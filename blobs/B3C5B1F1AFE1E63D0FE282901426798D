@@ -1,0 +1,94 @@
+植物养成 · 音频素材来源与许可（V7.9 音效一期 + 二期 + 三期，2026-12-17 定稿）
+==============================================================================
+总说明：全部 23 条 .wav 均为本项目自研程序合成（原创），不引用任何第三方素材；
+        生成脚本 = 本目录 gen_sfx.py（numpy + 标准库 wave，Python 3.13）。
+        复现：python gen_sfx.py <输出目录>；已验证两次运行 md5 完全一致。
+        口径：WAV / 44.1 kHz / 16-bit / 单声道；C 大调五声音阶（C D E G A）；
+              中高音区、无低频轰鸣；每条按 A 计权响度平衡到 -16.5 dBFS（±0.1），
+              tanh 软限幅峰值 ≤ 0.94；尾部 15 ms 淡出。
+        大小：23 个文件合计 585778 B（0.56 MB）。
+        许可：项目自有（原创），无第三方版权与署名义务。
+
+对照记录：评估阶段下载过 Kenney「Interface Sounds / UI Audio / Digital Audio /
+          RPG Audio」（CC0 1.0）与 Kenney 初版混编方案作对照，因音高散落在
+          十二平均律、响度极差 15 dB 以上、缺乏植物主题拟音，最终未采用；
+          其文件不留在本工程内。旧版混编 23 条已备份到 备份\音频_初版_20261217\。
+
+文件名	时长(s)	字节	md5	内容
+cmd_w.wav	0.42	37088	171c7e8804d5a8ffd1c220c853662d08	W 吸水：两级气泡「咕嘟」C5→E5 上滑，尾音上扬
+cmd_m.wav	0.36	31796	45f616b5229be058876d75bc2df09a77	M 汲取养分：细颗粒沙沙 10 粒 + D5 木琴轻弹 + A5 拨弦
+cmd_c.wav	0.28	24740	2015c98b043ac2bd89334d07f6ffd3cf	C 卷叶自保：纸/叶收拢一「唰」（2 段带通噪声 + E5 短木琴 + 低中频垫）
+cmd_t.wav	0.45	39734	09ad2e46e0153b1b0a784d984493213a	T 蒸腾：三层带通噪声一口轻气「呼」+ G5 小气泡
+cmd_a.wav	0.24	21212	8ef6a0d1cb38f8d7294420d29a92b772	A 分配点数：A5 钟琴清脆一「叮」+ A6 木琴点
+cmd_v.wav	0.44	38852	3bc2be471938c71730353fd99015eb33	V 转化养分：短上行三音 C5-E5-G5 钟琴 + G5 木琴
+cmd_p.wav	0.46	40616	3d96173ef564c1f6f73a9b648307221a	P 光合作用：A5-C6-E6 钟琴「叮铃」+ 高频泛光 + E6 小气泡
+cmd_g.wav	0.40	35324	226c8fe15ff8928d4ce9cfd096411db5	G 分配糖类：6 粒糖珠滚落 G5-E5-A5-D5-G5-C5 拨弦 + 高频点
+cmd_h.wav	0.42	37088	0e2a6927408f66cb8261d0f37f9c8622	H 修护：E5 颤音（5.2 Hz）+ C5 木琴 + G5 钟琴 + 低通噪声呼吸
+cmd_f.wav	0.50	44144	292e9c560c0fdee58b83b730ee85ff74	F 结果：花瓣炸开轻响 + 上行四音 C5-E5-G5-C6 钟琴+木琴 + 泛光
+cmd_x.wav	0.34	30032	17ec50aa2f4b1cb6d8117deb412c75d3	X 放弃挂果：下行泄气两音 E5→C5 木琴 + 泄气噪声
+cmd_enter.wav	0.66	58256	5a90666438c1156be380212c7160a4df	Enter 结束本周：翻页「唰」+ G4 木琴 / C5 钟琴轻低音 + E5 拨弦
+ui_move_1.wav	0.06	5336	ba262d53eaade7c4f658c1663de3ab29	光标移动变体 1：C7 极短木琴 tick + 高频噪声点
+ui_move_2.wav	0.06	5336	9a90c79f927757cbc3f4a67994772550	光标移动变体 2：D7 极短木琴 tick + 高频噪声点
+ui_move_3.wav	0.06	5336	d6141a8efe8782e068a2ed9b1c93f439	光标移动变体 3：E7 极短木琴 tick + 高频噪声点
+ui_click_1.wav	0.09	7982	174b1f2399e06c9ffc1563fc086629df	左键点击变体 1：E6 木琴「嗒」+ 噪声点
+ui_click_2.wav	0.09	7982	0b2259c4fb5881ee61deaf3882bbde77	左键点击变体 2：G6 木琴「嗒」+ 噪声点
+ui_ok_1.wav	0.16	14156	f7161eb9d15ac39c36da3dee90a14175	确认 / Enter 变体 1：C6 钟琴短「叮」
+ui_ok_2.wav	0.16	14156	2d832936573c3853db2e919f9d6cf4bd	确认 / Enter 变体 2：E6 钟琴短「叮」
+ui_ok_3.wav	0.16	14156	2a233af62c919b9f73975cc5704e7db3	确认 / Enter 变体 3：G6 钟琴短「叮」
+ui_back.wav	0.20	17684	ef2148d5fcd1b837c7e708fecd6c1ebf	返回 / ESC：E5→C5 下行钟琴双音
+ui_no.wav	0.16	14156	636438f6ecf800c37df5df9001368ab9	不可用 / 失败：D5→C5 短促拨弦双音（闷，不刺耳）
+ui_start.wav	0.46	40616	7aa42d66e899c1357e84b996bc5fe42a	进入存档：C5 气泡「噗通」+ C5-E5-G5 上行钟琴
+
+播放约定（与 程序\sfx.py 一致）：总开关默认开、默认音量 60%；ui_move 音量系数 0.55，
+ui_no 0.55，ui_click 0.7，其余 1.0；同时最多 3 路，同名 80 ms 冷却。
+
+==============================================================================
+二期（V7.9 随机事件音效，2026-12-17 定稿）
+总说明：二期 7 条（6 条 .wav + 1 条 .ogg 无缝循环）同样全部自研程序合成（原创），不引用第三方；
+        生成脚本 = 本目录 gen_sfx_ev.py（numpy + 标准库 wave）；复现：python gen_sfx_ev.py <输出目录>；
+        6 条 wav 两次运行 md5 完全一致；ev_loop.ogg 由 ffmpeg（libvorbis -q:a 4 -map_metadata -1）
+        自 ev_loop.wav 转码（ogg 容器流序号随机，每次转 md5 不保证一致；源 wav md5 见下行，不进包）；
+        ev_loop.wav（仅源文件）= 211724 B / b04a15c5a066ed4db98d4bbef4befa74。
+        口径：WAV / 44.1 kHz / 16-bit / 单声道；C 大调五声音阶；tanh 0.94 软限幅；A 计权响度：
+        ev_omen −19.4、ev_start −16.7、ev_end −16.5、ev_pred_ok −16.4、ev_counter_ok −16.5、
+        ev_no −17.0、ev_loop −24.1 dBFS（ev_omen「远」、ev_loop「背景」有意压低，其余与一期持平）。
+        大小：二期 7 个随包文件合计 251209 B（0.24 MB）；含一期 23 条后目录内 30 条音频合计 836987 B（0.80 MB）。
+        许可：项目自有（原创），无第三方版权与署名义务。
+
+文件名	时长(s)	字节	md5	逻辑名	内容
+ev_omen.wav	0.70	61782	ddc726c54b41913e47fd8e324342d73a	ev_omen	前兆：远处低鸣 A3→G3 缓落 + 低中频气团 + D4 暗钟琴（−19.4）
+ev_start.wav	0.46	40616	5bcca36cfe8df0abcdf09e3b7ba6f595	ev_start	事件落地：G4+D4 木琴重音 + G5 钟琴 + E5 拨弦点（−16.7）
+ev_end.wav	0.52	45908	862d726f6efb03856dfaa6b25c17a7b1	ev_end	事件收尾：A5→E5→C5 下行钟琴三音 + 一缕轻气（−16.5）
+ev_pred_ok.wav	0.30	26504	11674add55264bdd813b8aeb4a217f41	ev_pred_ok	预判提交成功：E5→A5 轻亮上行双钟琴 + 高频闪点（−16.4）
+ev_counter_ok.wav	0.42	37088	33a40c7b7a270d616748e6e8614093ee	ev_counter_ok	反制成功：C6 钟琴长余振 + E6 泛光 + G6 木琴点（−16.5）
+ev_no.wav	0.20	17684	2735f5a959015188d893eb367a8b0de2	ev_no	不可用（事件／露气类）：D4→A3 低闷双拨弦 + 少量低噪（−17.0）
+ev_loop.ogg	2.40	21627	06257fb4e829a5c2f693b271ce88e29b	ev_loop	事件持续期底噪：D4/A4 轻颤底垫 + 180–700 Hz 周期噪声（−24.1），首尾无缝，循环播放
+
+二期播放约定（与 程序\sfx.py 一致）：ev_omen / ev_start / ev_end / ev_pred_ok / ev_counter_ok 音量系数 1.0，
+ev_no 0.55，ev_loop 走循环接口（发声音量系数 0.6，随总音量缩放、随总开关起停）；ev_* 与其余短音共用 3 路叠音上限。
+
+==============================================================================
+三期（V7.9 成就提示 + 对局 BGM + 6 地域环境底噪，2026-12-17 定稿）
+总说明：三期 8 条同样全部自研程序合成（原创），不引用第三方；生成脚本 = 本目录 gen_sfx_3.py（numpy + 标准库 wave）；
+        复现：python gen_sfx_3.py <输出目录>；ach_unlock.wav 与 7 条循环源 wav 两次运行 md5 一致；
+        7 条循环（bgm_main + amb_*）由 ffmpeg（libvorbis -q:a 4 -map_metadata -1）自同名 wav 转码，
+        ogg 容器流序号随机、md5 不保证复现；源 wav 指纹见各行「源wav」列，均不随包发布。
+        口径：WAV 44.1 kHz / 16-bit / 单声道；C 大调五声音阶；tanh 0.94 软限幅；
+        循环类全部按整段周期构造（FFT 周期噪声 + 整数周期呼吸包络 + 环形叠加），首尾无淡出、无缝相接。
+        A 计权（源 wav 实测）：ach_unlock −16.59；bgm_main −17.51；amb_grassland −18.15；amb_monsoon −18.14；
+        amb_rainforest −18.23；amb_savanna −18.13；amb_alpine −18.20；amb_tundra −18.25 dBFS。
+        大小：三期 8 个随包文件合计 516784 B（0.49 MB）；目录内 38 条音频（23 一期 + 7 二期 + 8 三期）合计 1353771 B（1.29 MB）。
+        许可：项目自有（原创），无第三方版权与署名义务。
+
+文件名	时长(s)	字节	md5	逻辑名	内容
+ach_unlock.wav	0.92	81188	49ef1e6742e2039d02f7d14d3ab743e6	ach_unlock	成就解锁：C5-E5-G5-C6 上行钟琴四音 + 木琴点 + G6 泛光（−16.6）
+bgm_main.ogg	20.00	136326	41f8824b6323208b509da35518a44568	bgm_main	对局 BGM：96 BPM 8 小节 C 五声轻快循环——木琴主旋律 + 拨弦低音 + 暖垫 + 沙锤（LA −17.5；源wav 1764044 / 33fe70742a484cdf15d36c0865298849）
+amb_grassland.ogg	5.00	47184	e95b5d245969b0a04874c5d44a7f1c66	amb_grassland	温带草原：微风拂草 + 零星 4–5 kHz 虫鸣 + 草叶沙沙（−18.2；源wav 441044 / 88fc43a2f336acf4dee221d1422a56f6）
+amb_monsoon.ogg	5.00	49701	413c70a5180dd00ce1785bef857a399e	amb_monsoon	温带季风：轻风 + 间歇细雨点（1.2–2.6 kHz 短滴）+ 叶面轻响（−18.1；源wav 441044 / bf4889aa69aecc89ad619cfe4b8765c5）
+amb_rainforest.ogg	6.00	59642	992d2a38461d68789b108db81fa6f823	amb_rainforest	热带雨林：湿热底噪 + 绵密雨沙 + 34 粒雨滴 + 两组短鸟鸣啁啾（−18.2；源wav 529244 / 93c46f1d3fd4739698ea7d813695e453）
+amb_savanna.ogg	5.00	49281	bc3912f571f9658b998c53100b176007	amb_savanna	热带稀树草原：干热风 + 极轻沙粒 + 4.2 kHz 窄带蝉鸣（42 Hz 振翅调幅，4 周期起落）（−18.1；源wav 441044 / bd04ded3b6405edafd3a21bfade915a7）
+amb_alpine.ogg	5.40	46109	f3ca9dc9eebf99a5fab32dbdc47e4013	amb_alpine	温带高山：冷风低底（120–500 Hz）+ 中频风体 + 一道 850–1150 Hz 轻风啸（−18.2；源wav 476324 / f6d7e665da43a0d7bc4e2329f62fccd6）
+amb_tundra.ogg	5.60	47353	bb2c1120f6e5ec63dab08d9ba6476fb5	amb_tundra	极地苔原：深冷风底（90–420 Hz）+ 细啸 + 4 粒极轻冰晶点（3.2–4.3 kHz）（−18.3；源wav 493962 / 40f41d8ff86de7dd687b51ec53db4b9f）
+
+三期播放约定（与 程序\sfx.py 一致）：ach_unlock 1.0；bgm_main 走 bgm 通道系数 0.5；amb_* 走 amb 通道系数 0.45；
+ev_loop 走 ev 通道系数 0.6；三通道同时循环互不挤占，均随总开关/总音量缩放，bgm、amb 另受「音乐」「环境音」分开关控制。

@@ -1,0 +1,18 @@
+@echo off
+rem V7.9 launcher: start updater first (it checks/updates then launches launcher.pyw). ASCII-only: cmd may decode literals as GBK.
+set "HERE=%~dp0"
+if exist "%HERE%runtime\pythonw.exe" goto use_embed
+if exist "D:\Python\pythonw.exe" goto use_dev
+goto nopy
+
+:use_embed
+start "" "%HERE%runtime\pythonw.exe" "%HERE%updater.pyw"
+exit
+
+:use_dev
+start "" "D:\Python\pythonw.exe" "%HERE%updater.pyw"
+exit
+
+:nopy
+echo [ERROR] pythonw.exe not found. Install Python 3 or put runtime\pythonw.exe next to this file.
+pause

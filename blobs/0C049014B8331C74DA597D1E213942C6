@@ -1,0 +1,298 @@
+# -*- coding: utf-8 -*-
+r"""《植物养成》V7.9 音效二期合成器 —— 随机事件 7 条「灵动活泼轻快」植物音色家族
+
+用法： python gen_sfx_ev.py <输出目录>
+听感规格见 版本迭代\V7-当前版\方案\音效设计_二期_方案_r1.md。
+基准：与一期同源——C 大调五声音阶（C D E G A），中高音区、短促、无低频轰鸣；
+      ev_omen / ev_loop 有意压低（远、轻，不抢戏），其余按 A 计权 −16.5 dBFS 左右对齐
+      （平衡迭代实测收敛于 −16.4 ~ −17.0 dBFS），tanh 软限幅峰值 ≤ 0.94。
+输出： ev_omen.wav ev_start.wav ev_end.wav ev_pred_ok.wav ev_counter_ok.wav
+       ev_no.wav ev_loop.wav（循环底噪先出 2.4 s 整周期 wav，再用外部命令转 ogg：
+       ffmpeg -y -i ev_loop.wav -c:a libvorbis -q:a 4 -map_metadata -1 ev_loop.ogg）
+"""
+import os
+import sys
+import wave
+import numpy as np
+
+SR = 44100
+
+# C 大调五声音阶（Hz，含低八度）
+NOTE = {
+    "C3": 130.81, "D3": 146.83, "E3": 164.81, "G3": 196.00, "A3": 220.00,
+    "C4": 261.63, "D4": 293.66, "E4": 329.63, "G4": 392.00, "A4": 440.00,
+    "C5": 523.25, "D5": 587.33, "E5": 659.25, "G5": 783.99, "A5": 880.00,
+    "C6": 1046.50, "D6": 1174.66, "E6": 1318.51, "G6": 1567.98, "A6": 1760.00,
+}
+
+
+def _t(n):
+    return np.arange(n) / SR
+
+
+def bp(x, lo, hi, order=4):
+    n = len(x)
+    X = np.fft.rfft(x)
+    f = np.maximum(np.fft.rfftfreq(n, 1.0 / SR), 1e-6)
+    g = 1.0 / np.sqrt(1.0 + (lo / f) ** (2 * order)) / np.sqrt(1.0 + (f / hi) ** (2 * order))
+    return np.fft.irfft(X * g, n)
+
+
+def pk(x, v=1.0):
+    m = np.max(np.abs(x)) + 1e-12
+    return x * (v / m)
+
+
+def place(buf, x, at):
+    i = int(SR * at)
+    j = min(len(buf), i + len(x))
+    if j > i:
+        buf[i:j] += x[:j - i]
+
+
+def space(x, mix=0.10, d=0.030, fb=0.45):
+    D = int(SR * d)
+    y = x.copy()
+    if len(x) > D:
+        y[D:] += mix * x[:-D]
+    if len(x) > 2 * D:
+        y[2 * D:] += mix * fb * x[:-2 * D]
+    if len(x) > 3 * D:
+        y[3 * D:] += mix * fb * fb * x[:-3 * D]
+    return y
+
+
+def tone_marimba(f, dur, tau=0.12, amp=1.0, seed=None):
+    n = int(SR * dur)
+    t = _t(n)
+    y = np.zeros(n)
+    for r, a, tk in ((1.0, 1.0, 1.0), (3.98, 0.30, 0.32), (9.20, 0.09, 0.14)):
+        fr = f * r
+        if fr < 17000:
+            y += a * np.sin(2 * np.pi * fr * t) * np.exp(-t / (tau * tk))
+    rng = np.random.default_rng(int(f) % 99991 if seed is None else seed)
+    y += bp(rng.standard_normal(n), 1500, 6000) * np.exp(-t / 0.0035) * 0.12
+    a0 = max(1, int(SR * 0.002))
+    y[:a0] *= np.linspace(0, 1, a0)
+    return amp * pk(y)
+
+
+def tone_bell(f, dur, tau=0.22, amp=1.0, seed=None, bright=1.0):
+    n = int(SR * dur)
+    t = _t(n)
+    y = np.zeros(n)
+    for r, a, tk in ((1.0, 1.0, 1.0), (2.0, 0.32 * bright, 0.70), (2.76, 0.16 * bright, 0.55),
+                     (4.07, 0.07 * bright, 0.40), (5.40, 0.05 * bright, 0.30)):
+        fr = f * r
+        if fr < 16000:
+            y += a * np.sin(2 * np.pi * fr * t + 0.3 * r) * np.exp(-t / (tau * tk))
+    if f * 1.003 < 16000:
+        y += 0.22 * np.sin(2 * np.pi * f * 1.003 * t) * np.exp(-t / (tau * 0.9))
+    rng = np.random.default_rng(int(f) % 99989 if seed is None else seed)
+    y += bp(rng.standard_normal(n), 3000, 9000) * np.exp(-t / 0.0025) * 0.06
+    a0 = max(1, int(SR * 0.0015))
+    y[:a0] *= np.linspace(0, 1, a0)
+    return amp * pk(y)
+
+
+def tone_pluck(f, dur, tau=0.10, amp=1.0, nh=12, seed=None):
+    n = int(SR * dur)
+    t = _t(n)
+    rng = np.random.default_rng(int(f) % 99971 + 7 if seed is None else seed)
+    y = np.zeros(n)
+    for k in range(1, nh + 1):
+        fk = f * k
+        if fk > 15000:
+            break
+        ph = rng.uniform(0, 0.4)
+        y += (1.0 / k ** 1.15) * np.sin(2 * np.pi * fk * t + ph * k) * np.exp(-t / (tau / (1 + 0.25 * (k - 1))))
+    a0 = max(1, int(SR * 0.0015))
+    y[:a0] *= np.linspace(0, 1, a0)
+    return amp * pk(y)
+
+
+def nz(dur, lo, hi, tau, att=0.003, seed=0, amp=1.0, rough=0.0, rough_hz=45.0, order=4):
+    n = int(SR * dur)
+    t = _t(n)
+    x = bp(np.random.default_rng(seed).standard_normal(n), lo, hi, order)
+    e = np.exp(-t / tau)
+    if rough > 0:
+        e = e * (1 - rough + rough * (0.5 + 0.5 * np.sin(2 * np.pi * rough_hz * t + 1.1)))
+    a0 = max(1, int(SR * att))
+    e[:a0] *= np.linspace(0, 1, a0)
+    return amp * pk(x * e)
+
+
+def hump(dur, lo, hi, att, tau, seed=0, amp=1.0, rough=0.0, rough_hz=55.0, order=4):
+    n = int(SR * dur)
+    t = _t(n)
+    x = bp(np.random.default_rng(seed).standard_normal(n), lo, hi, order)
+    a = np.clip(t / max(att, 1e-4), 0, 1)
+    d = np.exp(-np.maximum(t - att, 0) / tau)
+    e = a * d
+    if rough > 0:
+        e = e * (1 - rough + rough * (0.5 + 0.5 * np.sin(2 * np.pi * rough_hz * t)))
+    return amp * pk(x * e)
+
+
+def pad(total):
+    return np.zeros(int(SR * total))
+
+
+def la_db(x):
+    n = len(x)
+    N = 1 << (n - 1).bit_length()
+    X = np.fft.rfft(x, N)
+    f = np.fft.rfftfreq(N, 1.0 / SR)
+    f2 = f * f
+    num = (12194.0 ** 2) * (f2 ** 2)
+    den = (f2 + 20.6 ** 2) * np.sqrt((f2 + 107.7 ** 2) * (f2 + 737.9 ** 2)) * (f2 + 12194.0 ** 2)
+    ra = num / (den + 1e-20)
+    P = (np.abs(X) ** 2) * (ra ** 2) * 2.0
+    ms = P.sum() / (N * N)
+    return 10 * np.log10(ms + 1e-20) + 2.0
+
+
+LA_TARGET = -16.2
+
+
+def balance(x, target=LA_TARGET):
+    y = np.asarray(x, dtype=np.float64).copy()
+    y *= 10 ** ((-3.0 - 10 * np.log10(np.mean(y * y) + 1e-20)) / 20.0)
+    for _ in range(12):
+        cur = la_db(y)
+        y = y * (10 ** ((target - cur) / 20.0))
+        y = 0.94 * np.tanh(y / 0.94)
+    return y
+
+
+def finish(x, total=None, fade=0.015, target=LA_TARGET):
+    if total is not None:
+        n = int(SR * total)
+        y = np.zeros(n)
+        m = min(n, len(x))
+        y[:m] = x[:m]
+        x = y
+    b = max(1, int(SR * fade))
+    x[-b:] *= np.linspace(1, 0, b)
+    return balance(x, target)
+
+
+# ----------------------------- 二期 7 条 -----------------------------
+def ev_omen():  # 前兆：远处一声低鸣（A3 缓落 + 低中频气团），有意压低到 −19
+    buf = pad(0.70)
+    n = int(SR * 0.68)
+    t = _t(n)
+    # 低鸣：A3→G3 慢落 + 4.5Hz 轻颤，只有 1、2 次谐波
+    fr = NOTE["A3"] * (1.0 - 0.10 * (t / 0.68)) * (1 + 0.014 * np.sin(2 * np.pi * 4.5 * t))
+    ph = 2 * np.pi * np.cumsum(fr) / SR
+    env = np.clip(t / 0.16, 0, 1) ** 2 * np.exp(-np.maximum(t - 0.16, 0) / 0.22)
+    y = (np.sin(ph) + 0.22 * np.sin(2 * ph)) * env
+    place(buf, pk(y) * 0.9, 0.0)
+    place(buf, hump(0.64, 180, 520, att=0.16, tau=0.30, seed=301, amp=0.50, order=3), 0.0)
+    place(buf, tone_bell(NOTE["D4"], 0.40, tau=0.20, amp=0.30, seed=302, bright=0.5), 0.12)
+    return finish(space(buf, 0.12, 0.045), 0.70, fade=0.05, target=-19.0)
+
+
+def ev_start():  # 事件落地：一记重音（中高） G4+D4 木琴 + G5 钟琴
+    buf = pad(0.46)
+    place(buf, nz(0.10, 300, 1400, tau=0.022, att=0.003, seed=311, amp=0.45), 0.0)
+    place(buf, tone_marimba(NOTE["G4"], 0.38, tau=0.14, amp=0.95), 0.0)
+    place(buf, tone_marimba(NOTE["D4"], 0.32, tau=0.12, amp=0.55), 0.0)
+    place(buf, tone_bell(NOTE["G5"], 0.34, tau=0.15, amp=0.60, seed=312), 0.020)
+    place(buf, tone_pluck(NOTE["E5"], 0.18, tau=0.055, amp=0.30), 0.045)
+    return finish(space(buf, 0.12, 0.030), 0.46)
+
+
+def ev_end():  # 收尾：下行三音 A5→E5→C5 钟琴 + 一缕轻气
+    buf = pad(0.52)
+    place(buf, tone_bell(NOTE["A5"], 0.30, tau=0.14, amp=0.80), 0.0)
+    place(buf, tone_bell(NOTE["E5"], 0.32, tau=0.16, amp=0.85), 0.080)
+    place(buf, tone_bell(NOTE["C5"], 0.34, tau=0.18, amp=0.80), 0.160)
+    place(buf, tone_marimba(NOTE["C5"], 0.24, tau=0.10, amp=0.40), 0.160)
+    place(buf, hump(0.44, 700, 3000, att=0.06, tau=0.15, seed=321, amp=0.22), 0.02)
+    return finish(space(buf, 0.12, 0.032), 0.52)
+
+
+def ev_pred_ok():  # 预判提交成功：轻亮上行双音 E5→A5
+    buf = pad(0.30)
+    place(buf, tone_bell(NOTE["E5"], 0.24, tau=0.10, amp=0.80), 0.0)
+    place(buf, tone_bell(NOTE["A5"], 0.26, tau=0.12, amp=0.85), 0.075)
+    place(buf, nz(0.06, 5000, 10500, tau=0.02, seed=331, amp=0.12), 0.075)
+    return finish(buf, 0.30, fade=0.012)
+
+
+def ev_counter_ok():  # 反制成功：金属「叮」 C6 长余振 + E6 泛光 + 高频环鸣
+    buf = pad(0.42)
+    place(buf, tone_bell(NOTE["C6"], 0.42, tau=0.24, amp=0.95, seed=341, bright=1.5), 0.0)
+    place(buf, tone_bell(NOTE["E6"], 0.30, tau=0.14, amp=0.40, seed=342, bright=1.3), 0.008)
+    place(buf, tone_marimba(NOTE["G6"], 0.10, tau=0.03, amp=0.22), 0.0)
+    place(buf, nz(0.14, 4000, 11000, tau=0.06, att=0.002, seed=343, amp=0.18), 0.0)
+    return finish(space(buf, 0.14, 0.032), 0.42)
+
+
+def ev_no():  # 露气不足 / 不可用：低而闷的双拨弦 D4→A3，只留一点点低噪声
+    buf = pad(0.20)
+    place(buf, tone_pluck(NOTE["D4"], 0.12, tau=0.038, amp=0.90, nh=6), 0.0)
+    place(buf, tone_pluck(NOTE["A3"], 0.14, tau=0.048, amp=0.90, nh=6), 0.070)
+    place(buf, nz(0.10, 180, 700, tau=0.025, seed=351, amp=0.20), 0.0)
+    return finish(buf, 0.20, fade=0.012)
+
+
+def ev_loop():  # 事件持续：2.4 s 无缝循环底噪（全部频谱周期 = 整段长，首尾天然相接）
+    total = 2.40
+    n = int(SR * total)
+    t = np.arange(n) / SR
+    rng = np.random.default_rng(361)
+    # FFT 域周期噪声：带通 180~700 Hz，天然以 n 为周期
+    X = rng.standard_normal(n // 2 + 1) + 1j * rng.standard_normal(n // 2 + 1)
+    f = np.fft.rfftfreq(n, 1.0 / SR)
+    f = np.maximum(f, 1e-6)
+    g = 1.0 / np.sqrt(1.0 + (180.0 / f) ** 6) / np.sqrt(1.0 + (f / 700.0) ** 6)
+    nz1 = np.fft.irfft(X * g, n)
+    nz1 = nz1 / (np.max(np.abs(nz1)) + 1e-12)
+    # 两次缓慢起伏（2 个整周期），让底噪有「呼吸」而不机械
+    env = 0.55 + 0.45 * (0.5 - 0.5 * np.cos(2 * np.pi * 2 * t / total))
+    body = nz1 * env * 0.75
+    # 极轻的五声底垫：D4 + A4 颤音（2 个整周期），几乎听不见，只给「有事在酝酿」的底
+    trem = 0.5 + 0.5 * np.sin(2 * np.pi * 2 * t / total)
+    pad_tone = (np.sin(2 * np.pi * NOTE["D4"] * t) + 0.35 * np.sin(2 * np.pi * NOTE["A4"] * t)) * (0.25 + 0.75 * trem) * 0.18
+    pad_tone = pad_tone * 0.55
+    y = body + pad_tone
+    y = balance(y, -24.0)      # 背景级，压低
+    return y
+
+
+SOUNDS = [
+    ("ev_omen", ev_omen), ("ev_start", ev_start), ("ev_end", ev_end),
+    ("ev_pred_ok", ev_pred_ok), ("ev_counter_ok", ev_counter_ok),
+    ("ev_no", ev_no), ("ev_loop", ev_loop),
+]
+
+
+def write_wav(path, x):
+    y = np.clip(x, -1.0, 1.0)
+    pcm = (y * 32767.0).astype("<i2")
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(pcm.tobytes())
+
+
+def main(out_dir):
+    os.makedirs(out_dir, exist_ok=True)
+    total = 0
+    for name, fn in SOUNDS:
+        x = fn()
+        p = os.path.join(out_dir, name + ".wav")
+        write_wav(p, x)
+        sz = os.path.getsize(p)
+        total += sz
+        print("%-14s %5.2fs  %6d B  LA=%6.2f dBFS  peak=%.3f" % (
+            name, len(x) / SR, sz, la_db(x), float(np.max(np.abs(x)))))
+    print("TOTAL %d files, %d bytes (%.2f MB)" % (len(SOUNDS), total, total / 1024 / 1024))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1] if len(sys.argv) > 1 else "_out")

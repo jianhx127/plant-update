@@ -1,0 +1,645 @@
+# -*- coding: utf-8 -*-
+"""存档槽管理（V7 多存档 · 完善版）
+
+三个槽位各存一份独立快照，读写全部复用 stage1 的原子存档（写临时文件 → fsync
+→ os.replace），所以中途断电不会产生半个坏档。
+
+在原有「一档一文件 + 原子写」之上补四层保险：
+
+  1. 备份：每次写档前先把该槽现有内容复制到 存档\\备份\\存档{i}.bak.json
+     （滚动保留 1 份），误覆盖可回退。备份本身也走临时文件 + 替换。
+  2. 回收站：删档不再 os.remove，而是移进 存档\\回收站\\存档{i}_YYYYmmdd-HHMMSS.json，
+     只保留最近 RECYCLE_KEEP 份，误删可捞回。
+  3. 版本号：快照带「存档版本」，读档时与 stage1.SAVE_SCHEMA 比对；
+     旧版本的档静默兼容（from_snapshot 全部 .get 兜底），版本过新的档拒绝加载。
+  4. 摘要：meta() 现算 品种/地域/等级/周数/阶段/健康/挂果/保存时间/是否有备份。
+
+槽位文件：程序\\存档\\存档1.json / 存档2.json / 存档3.json
+备份文件：程序\\存档\\备份\\存档{i}.bak.json
+回收站：  程序\\存档\\回收站\\存档{i}_时间戳.json
+兼容旧单档：程序\\存档.json 会复制进槽 1（原文件保留，命令行版仍可继续用）。
+
+不复制任何规则逻辑：新建开局直接调 stage1 的 Plant + Clock 产出快照，
+与命令行版开局得到的是同一份数据结构。
+"""
+import os
+import json
+import time
+import glob
+import shutil
+import hashlib
+
+import stage1
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+SAVE_DIR = os.path.join(APP_DIR, "存档")
+BACKUP_DIR = os.path.join(SAVE_DIR, "备份")
+RECYCLE_DIR = os.path.join(SAVE_DIR, "回收站")
+LEGACY = os.path.join(APP_DIR, "存档.json")
+NAME_PATH = os.path.join(SAVE_DIR, "名册.json")   # 存档自定义名：只在这里，不进快照
+NAME_MAX = 12                                     # 名字最长字数（中文按字算）
+SLOT_COUNT = 3          # 槽位数；改这里即可扩档（界面按键见 ui_scene.KEY_ALIAS）
+RECYCLE_KEEP = 10       # 回收站最多留几份，超出的按时间从旧到新删
+SCHEMA = getattr(stage1, "SAVE_SCHEMA", 1)   # 本程序能读的最高快照版本
+
+os.makedirs(SAVE_DIR, exist_ok=True)
+
+
+def slot_path(i):
+    return os.path.join(SAVE_DIR, "存档%d.json" % i)
+
+
+def backup_path(i):
+    return os.path.join(BACKUP_DIR, "存档%d.bak.json" % i)
+
+
+def migrate_legacy():
+    """老的 程序\\存档.json → 槽 1（只复制，不删原文件）"""
+    if os.path.exists(LEGACY) and not os.path.exists(slot_path(1)):
+        shutil.copy2(LEGACY, slot_path(1))
+        return True
+    return False
+
+
+def exists(i):
+    return os.path.exists(slot_path(i))
+
+
+def has_backup(i):
+    return os.path.exists(backup_path(i))
+
+
+def _call(i, fn, *args):
+    """临时把 stage1 的存档路径指向某个槽，跑完立刻还原"""
+    old = stage1.SAVE_PATH
+    stage1.SAVE_PATH = slot_path(i)
+    try:
+        return fn(*args)
+    finally:
+        stage1.SAVE_PATH = old
+
+
+def _atomic_copy(src, dst):
+    """备份也走临时文件 + 替换，避免备份时正好断电留下半个 .bak"""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp = dst + ".tmp"
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+
+
+def _recycle_name(i, tag="存档"):
+    """回收站文件名：毫秒 + 序号，同一秒连删两次也不会互相覆盖"""
+    stamp = time.strftime("%Y%m%d-%H%M%S") + "-%03d" % int(time.time() * 1000 % 1000)
+    os.makedirs(RECYCLE_DIR, exist_ok=True)
+    dst = os.path.join(RECYCLE_DIR, "%s%d_%s.json" % (tag, i, stamp))
+    n = 2
+    while os.path.exists(dst):
+        dst = os.path.join(RECYCLE_DIR, "%s%d_%s_%d.json" % (tag, i, stamp, n))
+        n += 1
+    return dst
+
+
+def _park_name(kind, i):
+    """留底文件名：覆盖_1_20261211-002038.json
+
+    与 _recycle_name 的区别只在命名格式（kind 在前、带下划线），
+    这样按类型分组的回收站能落地，又不碰已经在用的旧函数。
+    """
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    os.makedirs(RECYCLE_DIR, exist_ok=True)
+    dst = os.path.join(RECYCLE_DIR, "%s_%d_%s.json" % (kind, i, stamp))
+    n = 2
+    while os.path.exists(dst):
+        dst = os.path.join(RECYCLE_DIR, "%s_%d_%s_%d.json" % (kind, i, stamp, n))
+        n += 1
+    return dst
+
+
+def save(i, snap):
+    """写槽；槽里已有「好档」就先滚一份 .bak，再走 stage1 的原子写。
+    坏档不滚 .bak——否则 r 恢复回来的还是坏档；改移回收站留证。"""
+    if exists(i):
+        _stash_existing(i)
+    return stage1.save_game(snap, path=slot_path(i))
+
+
+def _digest(path):
+    """文件内容摘要：判断两份档是否一模一样"""
+    try:
+        with open(path, "rb") as f:
+            return hashlib.md5(f.read()).hexdigest()
+    except OSError:
+        return ""
+
+
+def _stash_existing(i):
+    """把槽内现有内容处理掉：好档 → .bak；坏档 → 回收站\\坏档{i}_时间.json。
+    与现有 .bak 内容相同就跳过，避免把 .bak 覆盖成同一份（备份等于没有）。"""
+    p = slot_path(i)
+    try:
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        ver = int(d.get("存档版本", 0) or 0) if isinstance(d, dict) else 0
+        err = _validate(d)
+        if err is None and ver <= SCHEMA:
+            b = backup_path(i)
+            if os.path.exists(b) and _digest(b) == _digest(p):
+                return "same"          # 和现有备份一模一样，别白覆盖一层
+            _atomic_copy(p, b)
+            return "backup"
+        tag = "坏档"
+    except Exception:
+        tag = "坏档"
+    try:
+        shutil.move(p, _recycle_name(i, tag))
+        _prune_recycle()          # 坏档按槽只留 1 份，隔离后立刻清一次
+        return "quarantine"
+    except OSError:
+        return "none"
+
+
+def migrate(snap):
+    """旧档升级的唯一入口：只对「版本 < SCHEMA」的档补字段并打上版本号。
+    返回 (升级后的字典, 是否发生升级)；当前版本缺字段属坏档，不在这里补。"""
+    if not isinstance(snap, dict):
+        return snap, False
+    ver = int(snap.get("存档版本", 0) or 0)
+    if ver >= SCHEMA:
+        return snap, False
+    out = stage1._fill_defaults(snap)
+    out["存档版本"] = SCHEMA
+    return out, True
+
+
+def load(i):
+    """读槽；空槽返回 None，坏档 / 版本过新抛 ValueError（调用方负责提示）。
+    旧版本档先过 migrate() 补齐字段，再按当前版本严格校验。"""
+    if not exists(i):
+        return None
+    with open(slot_path(i), encoding="utf-8") as f:
+        snap = json.load(f)
+    ver = int(snap.get("存档版本", 0) or 0) if isinstance(snap, dict) else 0
+    if ver > SCHEMA:
+        raise ValueError("版本过新（存档版本 %d 高于本程序支持的 %d）" % (ver, SCHEMA))
+    snap, upgraded = migrate(snap)
+    if upgraded:
+        print("[存档] 槽%d 旧档已升级到 v%d" % (i, SCHEMA))
+    err = _validate(snap)
+    if err:
+        raise ValueError("%s（%s）" % err)
+    return snap
+
+
+def delete(i):
+    """删档 = 移进回收站，不再物理删除；回收站按类型分配额（见 _QUOTA）"""
+    p = slot_path(i)
+    if not os.path.exists(p):
+        return False
+    nm = name_of(i)
+    fn = _recycle_name(i)
+    shutil.move(p, fn)
+    d = _names()
+    d["槽"].pop(str(i), None)
+    if nm:
+        d["回收站"][os.path.basename(fn)] = nm
+    _names_save(d)
+    _prune_recycle()
+    return True
+
+
+_QUOTA = {"删档": 10, "覆盖": 1, "坏档": 1}   # 覆盖/坏档按槽算，删档全局算
+
+
+def _tag_of(name):
+    """文件名 → 留底类型。兼容 覆盖_1_.. / 坏档2_.. / 存档1_.. 三种写法"""
+    if name.startswith("覆盖_"):
+        return "覆盖"
+    if name.startswith("坏档"):
+        return "坏档"
+    return "删档"
+
+
+def _slot_of(name):
+    """文件名 → 槽号，兼容 坏档2_... 与 坏档_2_... 两种格式"""
+    s = name
+    for pre in ("覆盖_", "坏档_", "坏档", "存档"):
+        if s.startswith(pre):
+            s = s[len(pre):]
+            break
+    num = ""
+    for ch in s:
+        if ch.isdigit():
+            num += ch
+        else:
+            break
+    return int(num) if num else 0
+
+
+def _prune_recycle():
+    """分组留档：删档全局 10 份；覆盖、坏档每槽各 1 份
+
+    glob 用 *.json 而不是 存档*.json：_park_name 产出的「覆盖_/坏档_」
+    不以「存档」开头，旧写法会让它们永不进入清理。
+    """
+    groups = {}
+    for p in glob.glob(os.path.join(RECYCLE_DIR, "*.json")):
+        name = os.path.basename(p)
+        tag = _tag_of(name)
+        key = (tag, _slot_of(name) if tag != "删档" else 0)
+        groups.setdefault(key, []).append(p)
+    for (tag, _), group in groups.items():
+        quota = _QUOTA[tag]
+        if len(group) <= quota:
+            continue
+        group.sort(key=os.path.getmtime, reverse=True)
+        for old in group[quota:]:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+    d = _names()                     # 对账后的名册（孤儿键已在 _names 里过滤）
+    if d["回收站"]:
+        _names_save(d)
+    elif os.path.exists(NAME_PATH):
+        _names_save(d)               # 文件在但键全被过滤：把清空后的名册落盘
+
+
+def recycle_list():
+    """回收站清单（新→旧）。额外带 品种/等级/周数/可读，供回收站屏直接画。"""
+    files = glob.glob(os.path.join(RECYCLE_DIR, "*.json"))
+    files.sort(key=os.path.getmtime, reverse=True)
+    out = []
+    for p in files:
+        name = os.path.basename(p)
+        info = {"文件": name, "类型": _tag_of(name), "槽": _slot_of(name),
+                "时间": time.strftime("%m-%d %H:%M", time.localtime(os.path.getmtime(p))),
+                "字节": os.path.getsize(p), "名称": "",
+                "品种": "?", "等级": 0, "周数": 0, "可读": False}
+        info["名称"] = str(_names()["回收站"].get(name, "") or "")
+        try:
+            with open(p, encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict) and not _validate(d):
+                info.update(品种=d.get("品种", "?"), 等级=int(d.get("等级", 0)),
+                            周数=int(d.get("周数", 0)), 可读=True)
+        except Exception:
+            pass
+        out.append(info)
+    return out
+
+
+_LAST_RESTORE_MSG = ""          # 给界面取失败原因，不改函数签名
+
+
+def restore_backup(i):
+    """用 .bak 恢复槽位。先验后写、写后再验、失败回滚。
+
+    返回 bool（保持原签名）；失败原因放在 _LAST_RESTORE_MSG。
+    原档用 copy2 留底而不是 move：写失败时槽位不会变空。
+    """
+    global _LAST_RESTORE_MSG
+    b = backup_path(i)
+    if not os.path.exists(b):
+        _LAST_RESTORE_MSG = "没有备份"
+        return False
+
+    # ① 先校验备份：备份可能比主档旧一个版本（存档3.bak 就是 v0）
+    try:
+        with open(b, encoding="utf-8") as f:
+            snap = json.load(f)
+    except (OSError, ValueError):
+        _LAST_RESTORE_MSG = "备份不可用：无法解析"
+        return False
+    if not isinstance(snap, dict):
+        _LAST_RESTORE_MSG = "备份不可用：内容不是存档对象"
+        return False
+    ver = int(snap.get("存档版本", 0) or 0)
+    if ver > SCHEMA:
+        _LAST_RESTORE_MSG = "备份不可用：版本过新"
+        return False
+    snap, upgraded = migrate(snap)
+    err = _validate(snap)
+    if err:
+        _LAST_RESTORE_MSG = "备份不可用：" + err[0]
+        return False
+    if upgraded:
+        print("[存档] 槽%d 的备份是旧版，已升级到 v%d 再恢复" % (i, SCHEMA))
+
+    # ② 校验通过才动槽位：原档 copy 留底（copy 不 move，失败时原档还在）
+    p = slot_path(i)
+    parked = ""
+    if os.path.exists(p):
+        try:
+            parked = _park_name("覆盖", i)
+            shutil.copy2(p, parked)
+            _prune_recycle()          # 覆盖按槽只留 1 份，别只增不减
+        except OSError as exc:
+            _LAST_RESTORE_MSG = "留底失败，已取消：%s" % exc
+            return False
+
+    # ③ 写盘
+    try:
+        stage1.save_game(snap, path=p)
+    except Exception as exc:
+        _rollback(p, parked)
+        _LAST_RESTORE_MSG = "写入失败，已回滚：%s" % exc
+        return False
+
+    # ④ 写后自检：校验落盘的文件，不是内存里的 dict
+    try:
+        with open(p, encoding="utf-8") as f:
+            back = json.load(f)
+        err2 = _validate(back)
+    except Exception:
+        err2 = ("读不回", "写入后无法解析")
+    if err2:
+        _rollback(p, parked)
+        _LAST_RESTORE_MSG = "写入后校验失败，已回滚：" + err2[0]
+        return False
+
+    _LAST_RESTORE_MSG = "已恢复备份（原档已留底）"
+    return True
+
+
+def restore_from_recycle(name, slot):
+    """把回收站里的一份留档恢复到指定空槽。
+
+    返回 bool；失败原因放模块级 _LAST_RESTORE_MSG（沿用 restore_backup 的约定）。
+    目标槽必须为空：覆盖一个正在玩的档不在本函数职责内，交给界面拦。
+    """
+    global _LAST_RESTORE_MSG
+    slot = int(slot)
+    if not name or os.path.basename(name) != name or name.startswith("."):
+        _LAST_RESTORE_MSG = "文件名不合法"
+        return False
+    src = os.path.join(RECYCLE_DIR, name)
+    if not os.path.exists(src):
+        _LAST_RESTORE_MSG = "回收站里没有这一份"
+        return False
+    if not (1 <= slot <= SLOT_COUNT):
+        _LAST_RESTORE_MSG = "槽号超出范围：%d" % slot
+        return False
+    p = slot_path(slot)
+    if os.path.exists(p):
+        _LAST_RESTORE_MSG = "槽%d 已有存档，请选空槽或先删档" % slot
+        return False
+    try:
+        with open(src, encoding="utf-8") as f:
+            snap = json.load(f)
+    except (OSError, ValueError):
+        _LAST_RESTORE_MSG = "这份留档已损坏，无法解析"
+        return False
+    if not isinstance(snap, dict):
+        _LAST_RESTORE_MSG = "这份留档内容不是存档对象"
+        return False
+    ver = int(snap.get("存档版本", 0) or 0)
+    if ver > SCHEMA:
+        _LAST_RESTORE_MSG = "版本过新（v%d 高于本程序支持的 v%d）" % (ver, SCHEMA)
+        return False
+    snap, upgraded = migrate(snap)
+    err = _validate(snap)
+    if err:
+        _LAST_RESTORE_MSG = "这份留档不可用：" + err[0]
+        return False
+    try:
+        stage1.save_game(snap, path=p)
+    except Exception as exc:
+        _LAST_RESTORE_MSG = "写入失败：%s" % exc
+        try:
+            if os.path.exists(p):
+                os.remove(p)          # 半成品不能留在槽位上
+        except OSError:
+            pass
+        return False
+    try:
+        with open(p, encoding="utf-8") as f:
+            err2 = _validate(json.load(f))
+    except Exception:
+        err2 = ("读不回", "写入后无法解析")
+    if err2:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+        _LAST_RESTORE_MSG = "写入后校验失败：" + err2[0]
+        return False
+    d = _names()
+    nm = str(d["回收站"].get(name, "") or "")
+    try:
+        os.remove(src)               # 真·还原：写成功且自检通过才从回收站移除
+    except OSError:
+        pass
+    if nm:
+        d["槽"][str(slot)] = nm
+    d["回收站"].pop(name, None)
+    _names_save(d)
+    _LAST_RESTORE_MSG = "已恢复到槽%d%s" % (slot, "（旧版已升级）" if upgraded else "")
+    return True
+
+
+def purge_recycle(name):
+    """彻底删除回收站里的一份（不可撤销）。返回 bool。"""
+    if not name or os.path.basename(name) != name or name.startswith("."):
+        return False
+    p = os.path.join(RECYCLE_DIR, name)
+    if not os.path.exists(p):
+        return False
+    try:
+        os.remove(p)
+    except OSError:
+        return False
+    d = _names()
+    if d["回收站"].pop(name, None) is not None:
+        _names_save(d)
+    return True
+
+
+def _rollback(p, parked):
+    """把留底的「覆盖」件换回槽位；没有留底就什么都不做"""
+    if parked and os.path.exists(parked):
+        try:
+            os.replace(parked, p)
+        except OSError:
+            pass
+
+
+REQUIRED = ("品种", "地域", "周数", "等级", "健康", "成长值", "投入")
+
+
+def _validate(d):
+    """关键字段校验：返回 (短码, 详细) 或 None。
+    只查「能不能开成一局」，不补默认值——静默补默认等于替玩家改档。
+    短码给卡片标题（不截断中文），详细原因给管理存档卡。"""
+    if not isinstance(d, dict):
+        return ("内容异常", "内容不是存档对象")
+    missing = [k for k in REQUIRED if k not in d]
+    if missing:
+        return ("缺字段", "缺少字段：" + "、".join(missing))
+    if d["品种"] not in getattr(stage1, "KINDS", {}):
+        return ("品种未知", "品种不认识：%s" % d["品种"])
+    if d["地域"] not in getattr(stage1, "REGIONS", {}):
+        return ("地域未知", "地域不认识：%s" % d["地域"])
+    try:
+        int(d["等级"]), int(d["周数"])
+        if not isinstance(d["健康"], dict) or not d["健康"]:
+            return ("健康为空", "健康数据为空")
+        for k in ("健康", "成长值", "投入"):
+            for v in d[k].values():
+                float(v)
+    except (TypeError, ValueError, AttributeError):
+        return ("数值异常", "数值字段类型不对")
+    return None
+
+
+def _stage(lv, bearing, left):
+    """阶段名与规则层 Plant.stage 同一口径：种子 / 幼苗 / 成株 / 开花
+    挂果是开花期的一种状态，单独标出，方便一眼看出还有几周收果。"""
+    if bearing and lv >= getattr(stage1, "FRUIT_MIN_LEVEL", 5) and left > 0:
+        return "挂果中"
+    if lv >= 5:
+        return "开花"
+    if lv >= 3:
+        return "成株"
+    if lv >= 1:
+        return "幼苗"
+    return "种子"
+
+
+def _meta_shell(i, ver=0, code="", detail=""):
+    """统一的摘要骨架：坏档也只多一个 损坏/原因/详情，键集合与好档一致，
+    消费方永远不用猜字段在不在。"""
+    p = slot_path(i)
+    return {
+        "品种": "?", "地域": "?", "等级": 0, "周数": 0,
+        "阶段": "—", "挂果": False, "挂果剩周": 0,
+        "健康": 0, "水分": 0, "养分": 0, "糖类": 0,
+        "版本": ver, "有备份": has_backup(i),
+        "名称": name_of(i),
+        "时间": (time.strftime("%m-%d %H:%M", time.localtime(os.path.getmtime(p)))
+                 if os.path.exists(p) else "-- --:--"),
+        "损坏": True, "原因": code, "详情": detail,
+    }
+
+
+def meta(i):
+    """槽位摘要；空槽返回 None。坏档返回同一套键 + 损坏 True"""
+    p = slot_path(i)
+    if not os.path.exists(p):
+        return None
+    try:
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:
+        return _meta_shell(i, 0, "无法解析", "文件不是合法 json，读不出来")
+    ver = int(d.get("存档版本", 0) or 0) if isinstance(d, dict) else 0
+    if ver > SCHEMA:
+        return _meta_shell(i, ver, "版本过新",
+                           "该档来自更新的版本（v%d），请升级程序" % ver)
+    err = _validate(d)
+    if err:
+        return _meta_shell(i, ver, err[0], err[1])
+    hl = d.get("健康") or {}
+    lv = int(d.get("等级", 0))
+    left = int(d.get("挂果剩周", 0) or 0)
+    bearing = bool(d.get("挂果"))
+    return {
+        "品种": d.get("品种", "?"),
+        "地域": d.get("地域", "?"),
+        "等级": lv,
+        "周数": d.get("周数", 0),
+        "阶段": _stage(lv, bearing, left),
+        "挂果": bearing,
+        "挂果剩周": left,
+        "健康": round(sum(float(v) for v in hl.values()) / max(1, len(hl))),
+        "水分": round(float(d.get("体内水分", 0))),
+        "养分": round(float(d.get("体内养分", 0))),
+        "糖类": round(float(d.get("糖类", 0))),
+        "版本": ver,
+        "有备份": has_backup(i),
+        "名称": name_of(i),
+        "时间": time.strftime("%m-%d %H:%M", time.localtime(os.path.getmtime(p))),
+        "损坏": False, "原因": "", "详情": "",
+    }
+
+
+def all_meta():
+    return [meta(i) for i in range(1, SLOT_COUNT + 1)]
+
+
+def latest():
+    """最近写过的槽（「继续上次」用）；没有可读档时返回 0"""
+    best, best_t = 0, -1.0
+    for i in range(1, SLOT_COUNT + 1):
+        m = meta(i)
+        if not m or m.get("损坏"):
+            continue
+        t = os.path.getmtime(slot_path(i))
+        if t > best_t:
+            best, best_t = i, t
+    return best
+
+
+def new_game(i, kind, region="亚洲温带季风"):
+    """按命令行版同一套开局流程建新档：Plant → seed_temp → snapshot"""
+    p = stage1.Plant(kind, region)
+    c = stage1.Clock()
+    p.seed_temp(c)
+    snap = p.snapshot(c)
+    save(i, snap)
+    return snap
+
+
+# ---------------- 名册：存档自定义名（与快照完全分离） ----------------
+# 为什么单放一份：名字进快照会改 SAVE_SCHEMA 并波及老档迁移；而存档文件每次
+# save() 前都会把旧内容滚进 备份\，改名若走 save() 会把真实回退点挤掉。
+# 所以改名只写名册，不碰 存档i.json。
+def _name_clean(s):
+    s = "".join(ch for ch in str(s or "") if ch >= " " and ch != "\x7f")
+    s = " ".join(s.split())
+    return s[:NAME_MAX]
+
+
+def _names():
+    try:
+        with open(NAME_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict):
+            raise ValueError("名册不是对象")
+    except Exception:
+        d = {}
+    d.setdefault("版本", 1)
+    for k in ("槽", "回收站"):
+        if not isinstance(d.get(k), dict):
+            d[k] = {}
+    # 回收站段的键是文件名，文件被 prune/purge 清掉后在这里对账，孤儿键不再参与显示
+    d["回收站"] = {n: v for n, v in d["回收站"].items()
+                   if os.path.exists(os.path.join(RECYCLE_DIR, n))}
+    return d
+
+
+def _names_save(d):
+    tmp = NAME_PATH + ".tmp"
+    try:
+        os.makedirs(SAVE_DIR, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, NAME_PATH)
+        return True
+    except OSError as exc:
+        print("[名册] 写入失败：%s" % exc)
+        return False
+
+
+def name_of(i):
+    return str(_names()["槽"].get(str(int(i)), "") or "")
+
+
+def set_name(i, s):
+    nm = _name_clean(s)
+    d = _names()
+    if nm:
+        d["槽"][str(int(i))] = nm
+    else:
+        d["槽"].pop(str(int(i)), None)
+    _names_save(d)
+    return nm

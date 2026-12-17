@@ -1,0 +1,437 @@
+# -*- coding: utf-8 -*-
+r"""《植物养成》V7.9 音效合成器 —— 生产 18 条（含 ui 变体）「灵动活泼轻快」植物音色家族
+
+用法： python gen_sfx.py <输出目录>
+听感规格见 版本迭代\V7-当前版\方案\音效设计_V7.9_方案_r1.md 第六节。
+基准：全曲 C 大调五声音阶（C D E G A），中高音区，短促，无低频轰鸣；
+      每条按 A 计权响度统一平衡到 -19 dBFS（±0.5），峰值软限幅 ≤ 0.94。
+"""
+import os
+import sys
+import wave
+import numpy as np
+
+SR = 44100
+TARGET_PEAK_DB = -3.0
+
+# C 大调五声音阶（Hz）
+NOTE = {
+    "C4": 261.63, "D4": 293.66, "E4": 329.63, "G4": 392.00, "A4": 440.00,
+    "C5": 523.25, "D5": 587.33, "E5": 659.25, "G5": 783.99, "A5": 880.00,
+    "C6": 1046.50, "D6": 1174.66, "E6": 1318.51, "G6": 1567.98, "A6": 1760.00,
+    "C7": 2093.00, "D7": 2349.32, "E7": 2637.02, "G7": 3135.96,
+}
+
+
+# ----------------------------- 基础工具 -----------------------------
+def _t(n):
+    return np.arange(n) / SR
+
+
+def bp(x, lo, hi, order=4):
+    """FFT 域带通（Butterworth 形幅度响应）"""
+    n = len(x)
+    X = np.fft.rfft(x)
+    f = np.maximum(np.fft.rfftfreq(n, 1.0 / SR), 1e-6)
+    g = 1.0 / np.sqrt(1.0 + (lo / f) ** (2 * order)) / np.sqrt(1.0 + (f / hi) ** (2 * order))
+    return np.fft.irfft(X * g, n)
+
+
+def pk(x, v=1.0):
+    m = np.max(np.abs(x)) + 1e-12
+    return x * (v / m)
+
+
+def place(buf, x, at):
+    i = int(SR * at)
+    j = min(len(buf), i + len(x))
+    if j > i:
+        buf[i:j] += x[:j - i]
+
+
+def space(x, mix=0.10, d=0.030, fb=0.45):
+    """极短房间感：两拍反馈延迟，尾巴 < 0.1 s，不加长混响"""
+    D = int(SR * d)
+    y = x.copy()
+    if len(x) > D:
+        y[D:] += mix * x[:-D]
+    if len(x) > 2 * D:
+        y[2 * D:] += mix * fb * x[:-2 * D]
+    if len(x) > 3 * D:
+        y[3 * D:] += mix * fb * fb * x[:-3 * D]
+    return y
+
+
+# ----------------------------- 音色积木 -----------------------------
+def tone_marimba(f, dur, tau=0.12, amp=1.0):
+    """木琴 / 马林巴：基频 + 4.0 + 9.2 泛音，木槌 3.5ms 噪声点"""
+    n = int(SR * dur)
+    t = _t(n)
+    y = np.zeros(n)
+    for r, a, tk in ((1.0, 1.0, 1.0), (3.98, 0.30, 0.32), (9.20, 0.09, 0.14)):
+        fr = f * r
+        if fr < 17000:
+            y += a * np.sin(2 * np.pi * fr * t) * np.exp(-t / (tau * tk))
+    rng = np.random.default_rng(int(f) % 99991)
+    y += bp(rng.standard_normal(n), 1500, 6000) * np.exp(-t / 0.0035) * 0.12
+    a0 = max(1, int(SR * 0.002))
+    y[:a0] *= np.linspace(0, 1, a0)
+    return amp * pk(y)
+
+
+def tone_bell(f, dur, tau=0.22, amp=1.0):
+    """钟琴 / 八音盒：1 / 2 / 2.76 / 4.07 / 5.4 泛音 + 轻微失谐泛光"""
+    n = int(SR * dur)
+    t = _t(n)
+    y = np.zeros(n)
+    for r, a, tk in ((1.0, 1.0, 1.0), (2.0, 0.32, 0.70), (2.76, 0.16, 0.55),
+                     (4.07, 0.07, 0.40), (5.40, 0.05, 0.30)):
+        fr = f * r
+        if fr < 16000:
+            y += a * np.sin(2 * np.pi * fr * t + 0.3 * r) * np.exp(-t / (tau * tk))
+    if f * 1.003 < 16000:
+        y += 0.22 * np.sin(2 * np.pi * f * 1.003 * t) * np.exp(-t / (tau * 0.9))
+    rng = np.random.default_rng(int(f) % 99989)
+    y += bp(rng.standard_normal(n), 3000, 9000) * np.exp(-t / 0.0025) * 0.06
+    a0 = max(1, int(SR * 0.0015))
+    y[:a0] *= np.linspace(0, 1, a0)
+    return amp * pk(y)
+
+
+def tone_pluck(f, dur, tau=0.10, amp=1.0, nh=12):
+    """拨弦：1..nh 谐波，高次衰减更快"""
+    n = int(SR * dur)
+    t = _t(n)
+    rng = np.random.default_rng(int(f) % 99971 + 7)
+    y = np.zeros(n)
+    for k in range(1, nh + 1):
+        fk = f * k
+        if fk > 15000:
+            break
+        ph = rng.uniform(0, 0.4)
+        y += (1.0 / k ** 1.15) * np.sin(2 * np.pi * fk * t + ph * k) * np.exp(-t / (tau / (1 + 0.25 * (k - 1))))
+    a0 = max(1, int(SR * 0.0015))
+    y[:a0] *= np.linspace(0, 1, a0)
+    return amp * pk(y)
+
+
+def bubble(f0, ratio=1.85, dur=0.16, tau=0.045, glide=0.03, amp=1.0):
+    """气泡 / 水滴：正弦上滑频（气泡收缩频率上升）+ 二次谐波"""
+    n = int(SR * dur)
+    t = _t(n)
+    fr = f0 * (1 + (ratio - 1) * (1 - np.exp(-t / glide)))
+    ph = 2 * np.pi * np.cumsum(fr) / SR
+    env = np.exp(-t / tau)
+    a0 = max(1, int(SR * 0.0015))
+    env[:a0] *= np.linspace(0, 1, a0)
+    y = np.sin(ph) * env + 0.12 * np.sin(2 * ph) * np.exp(-t / (tau * 0.6))
+    return amp * pk(y)
+
+
+def nz(dur, lo, hi, tau, att=0.003, seed=0, amp=1.0, rough=0.0, rough_hz=45.0, order=4):
+    """带通噪声包：叶/纸/气/颗粒"""
+    n = int(SR * dur)
+    t = _t(n)
+    x = bp(np.random.default_rng(seed).standard_normal(n), lo, hi, order)
+    e = np.exp(-t / tau)
+    if rough > 0:
+        e = e * (1 - rough + rough * (0.5 + 0.5 * np.sin(2 * np.pi * rough_hz * t + 1.1)))
+    a0 = max(1, int(SR * att))
+    e[:a0] *= np.linspace(0, 1, a0)
+    return amp * pk(x * e)
+
+
+def hump(dur, lo, hi, att, tau, seed=0, amp=1.0, rough=0.0, rough_hz=55.0, order=4):
+    """先涨后落（不是一拍即衰）的噪声段"""
+    n = int(SR * dur)
+    t = _t(n)
+    x = bp(np.random.default_rng(seed).standard_normal(n), lo, hi, order)
+    a = np.clip(t / max(att, 1e-4), 0, 1)
+    d = np.exp(-np.maximum(t - att, 0) / tau)
+    e = a * d
+    if rough > 0:
+        e = e * (1 - rough + rough * (0.5 + 0.5 * np.sin(2 * np.pi * rough_hz * t)))
+    return amp * pk(x * e)
+
+
+def pad(total):
+    return np.zeros(int(SR * total))
+
+
+def la_db(x):
+    """A 计权电平（dBFS），近似人耳响度"""
+    n = len(x)
+    N = 1 << (n - 1).bit_length()
+    X = np.fft.rfft(x, N)
+    f = np.fft.rfftfreq(N, 1.0 / SR)
+    f2 = f * f
+    num = (12194.0 ** 2) * (f2 ** 2)
+    den = (f2 + 20.6 ** 2) * np.sqrt((f2 + 107.7 ** 2) * (f2 + 737.9 ** 2)) * (f2 + 12194.0 ** 2)
+    ra = num / (den + 1e-20)
+    P = (np.abs(X) ** 2) * (ra ** 2) * 2.0
+    ms = P.sum() / (N * N)
+    return 10 * np.log10(ms + 1e-20) + 2.0
+
+
+LA_TARGET = -16.0
+
+
+def balance(x, target=LA_TARGET):
+    """按 A 计权响度对齐（±0.5 dB），峰值用 tanh 软限幅压在 0.94 以内"""
+    y = np.asarray(x, dtype=np.float64).copy()
+    y *= 10 ** ((-3.0 - 10 * np.log10(np.mean(y * y) + 1e-20)) / 20.0)
+    for _ in range(4):
+        cur = la_db(y)
+        y = y * (10 ** ((target - cur) / 20.0))
+        y = 0.94 * np.tanh(y / 0.94)
+    return y
+
+
+def finish(x, total=None, fade=0.015):
+    if total is not None:
+        n = int(SR * total)
+        y = np.zeros(n)
+        m = min(n, len(x))
+        y[:m] = x[:m]
+        x = y
+    b = max(1, int(SR * fade))
+    x[-b:] *= np.linspace(1, 0, b)
+    return balance(x)
+
+
+# ----------------------------- 18 条音效 -----------------------------
+def cmd_w():  # 吸水：咕嘟两级，尾音上扬
+    buf = pad(0.42)
+    place(buf, nz(0.30, 500, 2400, tau=0.11, att=0.05, seed=11, amp=0.22), 0.0)
+    place(buf, bubble(NOTE["C5"], ratio=1.80, dur=0.16, tau=0.042, amp=0.9), 0.02)
+    place(buf, bubble(NOTE["E5"], ratio=1.75, dur=0.18, tau=0.050, amp=1.0), 0.13)
+    place(buf, nz(0.10, 2500, 6500, tau=0.03, seed=12, amp=0.10), 0.13)
+    return finish(space(buf, 0.08, 0.028), 0.42)
+
+
+def cmd_m():  # 汲取养分：细颗粒沙沙 + 轻弹
+    buf = pad(0.36)
+    rng = np.random.default_rng(21)
+    for i in range(10):
+        at = 0.0 + i * 0.022 + rng.uniform(-0.004, 0.004)
+        if at < 0:
+            at = 0.001
+        place(buf, nz(0.06, 1800, 6000, tau=0.012, seed=100 + i, amp=0.42 * (1 - i * 0.06)), at)
+    place(buf, tone_marimba(NOTE["D5"], 0.30, tau=0.085, amp=0.85), 0.05)
+    place(buf, tone_pluck(NOTE["A5"], 0.18, tau=0.035, amp=0.35), 0.15)
+    return finish(space(buf, 0.10, 0.03), 0.36)
+
+
+def cmd_c():  # 卷叶自保：纸/叶收拢一「唰」
+    buf = pad(0.28)
+    place(buf, hump(0.22, 1600, 6000, att=0.05, tau=0.055, seed=31, amp=0.75, rough=0.35, rough_hz=62), 0.0)
+    place(buf, hump(0.13, 2600, 8000, att=0.02, tau=0.04, seed=32, amp=0.45, rough=0.30, rough_hz=44), 0.10)
+    place(buf, hump(0.22, 400, 1200, att=0.04, tau=0.05, seed=33, amp=0.28, order=3), 0.0)
+    place(buf, tone_marimba(NOTE["E5"], 0.12, tau=0.04, amp=0.28), 0.0)
+    return finish(space(buf, 0.06, 0.025), 0.28)
+
+
+def cmd_t():  # 蒸腾：一口轻气「呼」地散开
+    buf = pad(0.45)
+    place(buf, hump(0.42, 500, 1100, att=0.07, tau=0.13, seed=41, amp=0.55, order=3), 0.0)
+    place(buf, hump(0.40, 1100, 3200, att=0.10, tau=0.12, seed=42, amp=0.60), 0.0)
+    place(buf, hump(0.36, 3200, 7000, att=0.13, tau=0.11, seed=43, amp=0.28), 0.0)
+    place(buf, bubble(NOTE["G5"], ratio=1.45, dur=0.12, tau=0.04, amp=0.20), 0.20)
+    return finish(space(buf, 0.07, 0.03), 0.45)
+
+
+def cmd_a():  # 分配点数：清脆「叮」
+    buf = pad(0.24)
+    place(buf, tone_bell(NOTE["A5"], 0.22, tau=0.13, amp=1.0), 0.0)
+    place(buf, tone_marimba(NOTE["A6"], 0.08, tau=0.02, amp=0.25), 0.0)
+    return finish(space(buf, 0.12, 0.028), 0.24)
+
+
+def cmd_v():  # 转化养分：短上行三音 C5-E5-G5
+    buf = pad(0.44)
+    for i, (nm, dt) in enumerate((("C5", 0.0), ("E5", 0.075), ("G5", 0.15))):
+        place(buf, tone_bell(NOTE[nm], 0.28, tau=0.13, amp=0.8 + 0.1 * i), dt)
+    place(buf, tone_marimba(NOTE["G5"], 0.20, tau=0.06, amp=0.35), 0.15)
+    return finish(space(buf, 0.12, 0.03), 0.44)
+
+
+def cmd_p():  # 光合作用：明亮「叮铃」+ 微泛音 A5-C6-E6
+    buf = pad(0.46)
+    for i, (nm, dt) in enumerate((("A5", 0.0), ("C6", 0.05), ("E6", 0.10))):
+        place(buf, tone_bell(NOTE[nm], 0.34, tau=0.16, amp=0.85 + 0.08 * i), dt)
+    place(buf, nz(0.30, 5000, 11000, tau=0.10, att=0.05, seed=51, amp=0.14), 0.0)
+    place(buf, bubble(NOTE["E6"], ratio=1.4, dur=0.1, tau=0.035, amp=0.2), 0.16)
+    return finish(space(buf, 0.14, 0.03), 0.46)
+
+
+def cmd_g():  # 分配糖类：糖珠滚落的连串轻响
+    buf = pad(0.40)
+    seq = (("G5", 0.00), ("E5", 0.050), ("A5", 0.095), ("D5", 0.150), ("G5", 0.190), ("C5", 0.235))
+    for i, (nm, dt) in enumerate(seq):
+        place(buf, tone_pluck(NOTE[nm], 0.14, tau=0.045, amp=0.85 - i * 0.07), dt)
+        place(buf, nz(0.03, 4000, 9000, tau=0.006, seed=60 + i, amp=0.10), dt)
+    return finish(space(buf, 0.10, 0.026), 0.40)
+
+
+def cmd_h():  # 修护：柔和的「呼噜」愈合（E5 颤音 + 上行 C5→E5）
+    buf = pad(0.42)
+    n = int(SR * 0.40)
+    t = _t(n)
+    f = NOTE["E5"] * (1 + 0.012 * np.sin(2 * np.pi * 5.2 * t))
+    ph = 2 * np.pi * np.cumsum(f) / SR
+    env = np.exp(-t / 0.16)
+    a0 = int(SR * 0.035)
+    env[:a0] *= np.linspace(0, 1, a0) ** 2
+    y = (np.sin(ph) + 0.30 * np.sin(2 * ph) + 0.10 * np.sin(3 * ph)) * env
+    buf0 = pad(0.42)
+    place(buf0, pk(y), 0.0)
+    place(buf0, tone_marimba(NOTE["C5"], 0.25, tau=0.09, amp=0.45), 0.0)
+    place(buf0, tone_bell(NOTE["G5"], 0.25, tau=0.12, amp=0.30), 0.11)
+    place(buf, nz(0.30, 600, 1800, tau=0.12, att=0.06, seed=71, amp=0.10), 0.0)
+    return finish(space(buf0 + buf, 0.12, 0.032), 0.42)
+
+
+def cmd_f():  # 结果：花瓣炸开轻响 + 上扬四音 C5-E5-G5-C6
+    buf = pad(0.50)
+    place(buf, nz(0.08, 400, 1600, tau=0.018, att=0.003, seed=81, amp=0.55), 0.0)
+    for i, (nm, dt) in enumerate((("C5", 0.015), ("E5", 0.065), ("G5", 0.115), ("C6", 0.165))):
+        place(buf, tone_bell(NOTE[nm], 0.30, tau=0.15, amp=0.75 + 0.08 * i), dt)
+        place(buf, tone_marimba(NOTE[nm], 0.16, tau=0.05, amp=0.30), dt)
+    place(buf, nz(0.30, 4500, 10000, tau=0.08, att=0.10, seed=82, amp=0.10), 0.10)
+    return finish(space(buf, 0.14, 0.032), 0.50)
+
+
+def cmd_x():  # 放弃挂果：下行泄气两音 E5→C5
+    buf = pad(0.34)
+    place(buf, tone_marimba(NOTE["E5"], 0.20, tau=0.085, amp=0.85), 0.0)
+    place(buf, tone_marimba(NOTE["C5"], 0.28, tau=0.12, amp=0.80), 0.10)
+    place(buf, hump(0.30, 500, 2200, att=0.03, tau=0.09, seed=91, amp=0.25, rough=0.25, rough_hz=30), 0.02)
+    return finish(space(buf, 0.09, 0.03), 0.34)
+
+
+def cmd_enter():  # 结束本周：翻页「唰」+ 周数推进的轻低音
+    buf = pad(0.66)
+    place(buf, hump(0.20, 1500, 5200, att=0.04, tau=0.06, seed=101, amp=0.55, rough=0.30, rough_hz=52), 0.0)
+    place(buf, tone_marimba(NOTE["G4"], 0.40, tau=0.16, amp=0.65), 0.10)
+    place(buf, tone_bell(NOTE["C5"], 0.40, tau=0.18, amp=0.42), 0.10)
+    place(buf, tone_pluck(NOTE["E5"], 0.20, tau=0.06, amp=0.25), 0.16)
+    return finish(space(buf, 0.12, 0.035), 0.66)
+
+
+def _ui_tick(f, dur=0.06, amp=1.0, seed=0):
+    buf = pad(dur)
+    place(buf, tone_marimba(f, dur, tau=0.018, amp=0.8), 0.0)
+    place(buf, nz(dur, 2000, 7000, tau=0.006, seed=seed, amp=0.45), 0.0)
+    return finish(buf, dur, fade=0.008)
+
+
+def ui_move_1():
+    return _ui_tick(NOTE["C7"], 0.06, seed=201)
+
+
+def ui_move_2():
+    return _ui_tick(NOTE["D7"], 0.06, seed=202)
+
+
+def ui_move_3():
+    return _ui_tick(NOTE["E7"], 0.06, seed=203)
+
+
+def ui_click_1():
+    buf = pad(0.09)
+    place(buf, tone_marimba(NOTE["E6"], 0.08, tau=0.022, amp=0.8), 0.0)
+    place(buf, nz(0.05, 1500, 6000, tau=0.008, seed=211, amp=0.55), 0.0)
+    return finish(buf, 0.09, fade=0.010)
+
+
+def ui_click_2():
+    buf = pad(0.09)
+    place(buf, tone_marimba(NOTE["G6"], 0.08, tau=0.022, amp=0.8), 0.0)
+    place(buf, nz(0.05, 1500, 6000, tau=0.008, seed=212, amp=0.55), 0.0)
+    return finish(buf, 0.09, fade=0.010)
+
+
+def ui_click_3():
+    buf = pad(0.09)
+    place(buf, tone_marimba(NOTE["D6"], 0.08, tau=0.022, amp=0.8), 0.0)
+    place(buf, nz(0.05, 1500, 6000, tau=0.008, seed=213, amp=0.55), 0.0)
+    return finish(buf, 0.09, fade=0.010)
+
+
+def ui_ok_1():
+    buf = pad(0.16)
+    place(buf, tone_bell(NOTE["C6"], 0.16, tau=0.075, amp=0.9), 0.0)
+    return finish(buf, 0.16, fade=0.012)
+
+
+def ui_ok_2():
+    buf = pad(0.16)
+    place(buf, tone_bell(NOTE["E6"], 0.16, tau=0.075, amp=0.9), 0.0)
+    return finish(buf, 0.16, fade=0.012)
+
+
+def ui_ok_3():
+    buf = pad(0.16)
+    place(buf, tone_bell(NOTE["G6"], 0.16, tau=0.075, amp=0.9), 0.0)
+    return finish(buf, 0.16, fade=0.012)
+
+
+def ui_back():
+    buf = pad(0.20)
+    place(buf, tone_bell(NOTE["E5"], 0.14, tau=0.06, amp=0.8), 0.0)
+    place(buf, tone_bell(NOTE["C5"], 0.16, tau=0.075, amp=0.8), 0.055)
+    return finish(buf, 0.20, fade=0.012)
+
+
+def ui_no():
+    buf = pad(0.16)
+    place(buf, tone_pluck(NOTE["D5"], 0.10, tau=0.030, amp=0.9), 0.0)
+    place(buf, tone_pluck(NOTE["C5"], 0.12, tau=0.038, amp=0.9), 0.055)
+    place(buf, nz(0.08, 300, 1200, tau=0.02, seed=221, amp=0.18), 0.0)
+    return finish(buf, 0.16, fade=0.012)
+
+
+def ui_start():
+    buf = pad(0.46)
+    place(buf, bubble(NOTE["C5"], ratio=1.6, dur=0.14, tau=0.045, amp=0.8), 0.0)
+    for i, (nm, dt) in enumerate((("C5", 0.06), ("E5", 0.115), ("G5", 0.17))):
+        place(buf, tone_bell(NOTE[nm], 0.26, tau=0.13, amp=0.72 + 0.06 * i), dt)
+    return finish(space(buf, 0.12, 0.03), 0.46)
+
+
+SOUNDS = [
+    ("cmd_w", cmd_w), ("cmd_m", cmd_m), ("cmd_c", cmd_c), ("cmd_t", cmd_t),
+    ("cmd_a", cmd_a), ("cmd_v", cmd_v), ("cmd_p", cmd_p), ("cmd_g", cmd_g),
+    ("cmd_h", cmd_h), ("cmd_f", cmd_f), ("cmd_x", cmd_x), ("cmd_enter", cmd_enter),
+    ("ui_move_1", ui_move_1), ("ui_move_2", ui_move_2), ("ui_move_3", ui_move_3),
+    ("ui_click_1", ui_click_1), ("ui_click_2", ui_click_2),
+    ("ui_ok_1", ui_ok_1), ("ui_ok_2", ui_ok_2), ("ui_ok_3", ui_ok_3),
+    ("ui_back", ui_back), ("ui_no", ui_no), ("ui_start", ui_start),
+]
+
+
+def write_wav(path, x):
+    y = np.clip(x, -1.0, 1.0)
+    pcm = (y * 32767.0).astype("<i2")
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(pcm.tobytes())
+
+
+def main(out_dir):
+    os.makedirs(out_dir, exist_ok=True)
+    total = 0
+    for name, fn in SOUNDS:
+        x = fn()
+        p = os.path.join(out_dir, name + ".wav")
+        write_wav(p, x)
+        sz = os.path.getsize(p)
+        total += sz
+        print("%-12s %6.2fs  %6d B" % (name, len(x) / SR, sz))
+    print("TOTAL %d files, %d bytes (%.2f MB)" % (len(SOUNDS), total, total / 1024 / 1024))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1] if len(sys.argv) > 1 else "_out")

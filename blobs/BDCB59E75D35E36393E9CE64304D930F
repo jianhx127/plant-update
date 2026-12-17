@@ -1,0 +1,2162 @@
+import copy
+import json
+import os
+import random
+
+SEASONS = ["春", "夏", "秋", "冬"]
+BASE_SUN = {"春": 55, "夏": 78, "秋": 52, "冬": 30}   # 各季节的日照基准
+# ---- 天气系统（第 3、4、6 点）----
+WEATHERS = ("晴", "阴", "雨", "雪", "雾")
+# 各气候类型的天气基础权重；雪由温度决定是否可能出现
+WEATHER_BASE = {
+    "温带季风":     {"晴": 3, "阴": 2, "雾": 1, "雨": 4, "雪": 1},
+    "温带高山":     {"晴": 4, "阴": 2, "雾": 2, "雨": 2, "雪": 2},
+    "热带稀树草原": {"晴": 5, "阴": 1, "雾": 1, "雨": 3, "雪": 0},
+    "热带雨林":     {"晴": 1, "阴": 2, "雾": 2, "雨": 5, "雪": 0},
+    "温带草原":     {"晴": 4, "阴": 3, "雾": 1, "雨": 2, "雪": 1},
+    "极地苔原":     {"晴": 3, "阴": 3, "雾": 3, "雨": 1, "雪": 3},
+}
+# 季节对天气权重的加成：夏季多雨、冬季多雪
+SEASON_WEATHER = {
+    "春": {"晴": 0,  "阴": 0,  "雨": 0,  "雪": -1, "雾": 0},
+    "夏": {"晴": 1,  "阴": 0,  "雨": 2,  "雪": -2, "雾": -1},
+    "秋": {"晴": 0,  "阴": 1,  "雨": 0,  "雪": 0,  "雾": 1},
+    "冬": {"晴": 1,  "阴": 1,  "雨": -1, "雪": 3,  "雾": 0},
+}
+# 天气对温度 / 光能基准 / 土壤含水量基准的修正
+WEATHER_EFFECT = {
+    "晴": {"temp": 1,  "sun": 15,  "soil": -10},
+    "阴": {"temp": -1, "sun": -20, "soil": 0},
+    "雨": {"temp": -3, "sun": -30, "soil": 15},
+    "雪": {"temp": -8, "sun": -35, "soil": 8},
+    "雾": {"temp": -2, "sun": -25, "soil": 5},
+}
+# 各气候类型的气温基准（再加季节偏移与天气修正）
+CLIMATE_TEMP = {
+    "温带季风": 12, "温带高山": 8, "热带稀树草原": 24,
+    "热带雨林": 26, "温带草原": 11, "极地苔原": -6,
+}
+SEASON_TEMP = {"春": 0, "夏": 8, "秋": 0, "冬": -14}
+SNOW_MAX_TEMP = 5          # 基准温度高于这个值就不会下雪
+
+# ---- 触发条件矩阵（第 6 点）：品种 → 5 类危害各自的触发阈值 ----
+# 比较方向固定：缺水看体内水分 ≤ 阈值；缺糖看糖类库存 ≤ 阈值；
+#              高温看温度 ≥ 阈值；严寒看温度 ≤ 阈值；光弱看环境光 ≤ 阈值
+# 数值口径：阈值取品种生理极限的绝对温度，不随气候平移；
+#           气候只决定"多久越一次界"，不决定"界在哪"（V6 第一步定稿）
+#           温度比较一律用显示值 self.temp（整数），保证界面与判定同源
+TRIGGER = {
+    "绿萝":   {"缺水": 8,  "缺糖": 2, "高温": 32, "严寒": 8,  "光弱": 8},
+    "仙人掌": {"缺水": 3,  "缺糖": 1, "高温": 34, "严寒": 4,  "光弱": 20},
+    "水稻":   {"缺水": 15, "缺糖": 3, "高温": 33, "严寒": 8,  "光弱": 12},
+    "雪松":   {"缺水": 3,  "缺糖": 1, "高温": 31, "严寒": -10, "光弱": 15},
+}
+# ---- 伤害矩阵（第 6 点）：品种 → 危害 → 每周对各器官扣多少健康 ----
+# 口径（V6 第二步定稿）：全部取整数，显示=结算=文档三处一致，不再有 0.7/1.4 被四舍五入抹平的问题
+# 取值按耐受三档：敏感 叶4茎2根1 / 一般 叶2茎1根1 / 耐受 叶1茎1根0
+# 叶恒为主伤器官（光合器官最先受损），茎减半，根再减半；水稻缺水单列一档（真怕干）
+ENV_DAMAGE = {
+    "绿萝": {
+        "缺水": {"根": 1, "茎": 2, "叶": 4},
+        "缺糖": {"根": 1, "茎": 1, "叶": 2},
+        "高温": {"根": 1, "茎": 2, "叶": 4},
+        "严寒": {"根": 1, "茎": 1, "叶": 2},
+        "光弱": {"根": 0, "茎": 1, "叶": 1}
+    },
+    "仙人掌": {
+        "缺水": {"根": 0, "茎": 1, "叶": 1},
+        "缺糖": {"根": 1, "茎": 1, "叶": 2},
+        "高温": {"根": 0, "茎": 1, "叶": 1},
+        "严寒": {"根": 1, "茎": 1, "叶": 2},
+        "光弱": {"根": 1, "茎": 2, "叶": 4}
+    },
+    "水稻": {
+        "缺水": {"根": 2, "茎": 2, "叶": 4},
+        "缺糖": {"根": 1, "茎": 1, "叶": 2},
+        "高温": {"根": 1, "茎": 2, "叶": 4},
+        "严寒": {"根": 1, "茎": 1, "叶": 2},
+        "光弱": {"根": 1, "茎": 1, "叶": 2}
+    },
+    "雪松": {
+        "缺水": {"根": 1, "茎": 1, "叶": 2},
+        "缺糖": {"根": 1, "茎": 1, "叶": 2},
+        "高温": {"根": 1, "茎": 1, "叶": 2},
+        "严寒": {"根": 0, "茎": 1, "叶": 1},
+        "光弱": {"根": 1, "茎": 1, "叶": 2}
+    }
+}
+ORGANS = ("根", "茎", "叶")
+LEVEL_BASE = 40            # Lv0 升 Lv1 需要的器官成长值（待办4：46→40）
+LEVEL_STEP = 8             # 每升一级，阈值 +8（Lv1→48、Lv2→56…）
+
+# ---- 品种：desc 一句话介绍，fit 是对各气候类型的适配度（0.3~1.2，乘在采集效率上）----
+KINDS = {
+    "绿萝":   {"desc": "耐阴喜湿，怕暴晒",   "fit": {"温带季风": 1.0, "温带高山": 0.7, "热带稀树草原": 0.7, "热带雨林": 1.2, "温带草原": 0.8, "极地苔原": 0.5}},
+    "仙人掌": {"desc": "耐旱喜晒，怕湿冷",   "fit": {"温带季风": 0.7, "温带高山": 0.6, "热带稀树草原": 1.2, "热带雨林": 0.5, "温带草原": 1.0, "极地苔原": 0.4}},
+    "水稻":   {"desc": "喜温喜湿，需水量大", "fit": {"温带季风": 1.1, "温带高山": 0.5, "热带稀树草原": 0.8, "热带雨林": 1.2, "温带草原": 0.7, "极地苔原": 0.3}},
+    "雪松":   {"desc": "耐寒耐晒，慢生",     "fit": {"温带季风": 0.9, "温带高山": 1.2, "热带稀树草原": 0.5, "热带雨林": 0.4, "温带草原": 0.9, "极地苔原": 1.0}},
+}
+# ---- 地域：大洲 + 生物群系，各对应一种气候类型 ----
+REGIONS = {
+    "亚洲温带季风":     "温带季风",
+    "亚洲温带高山":     "温带高山",
+    "非洲热带稀树草原": "热带稀树草原",
+    "南美热带雨林":     "热带雨林",
+    "北美温带草原":     "温带草原",
+    "极地苔原":         "极地苔原",
+}
+# ---- 地域的一句话气候特征（选地域时给玩家看）----
+REGION_DESC = {
+    "亚洲温带季风":     "四季分明，夏季多雨",
+    "亚洲温带高山":     "冬季漫长严寒，日照强",
+    "非洲热带稀树草原": "干湿两季分明，常年高温",
+    "南美热带雨林":     "高温高湿，雨多光少",
+    "北美温带草原":     "夏热冬冷，降水偏少",
+    "极地苔原":         "全年寒冷，生长季极短",
+}
+# ---- 难度分档（待办 6 · 方案 B）：与成长系数正交的第二个维度 ----
+# REACH = 240 周内既存活到第 240 周、又完成开花（Lv5）的局数占比
+# 口径：A 档无露气、12 种子、熟练打法；数据来源 diag_fit.py 全量
+#       → 方案\待办4_难度表_240周_改后.csv（2026-12-16 待办4 改后基线）
+REACH = {
+    "绿萝":   {"温带季风": 1.00, "温带高山": 1.00, "热带稀树草原": 0.75, "热带雨林": 1.00, "温带草原": 1.00, "极地苔原": 0.83},
+    "仙人掌": {"温带季风": 1.00, "温带高山": 1.00, "热带稀树草原": 1.00, "热带雨林": 0.50, "温带草原": 1.00, "极地苔原": 0.00},
+    "水稻":   {"温带季风": 1.00, "温带高山": 1.00, "热带稀树草原": 0.92, "热带雨林": 1.00, "温带草原": 1.00, "极地苔原": 0.00},
+    "雪松":   {"温带季风": 1.00, "温带高山": 1.00, "热带稀树草原": 1.00, "热带雨林": 0.17, "温带草原": 1.00, "极地苔原": 1.00},
+}
+# 门槛降序匹配，最后一档兜底；档位词只在本表出现一次，
+# 界面 / 规则 / 成就一律调 difficulty()，不许各自拼「偏难」「极限」这类词
+DIFF_TIERS = ((0.85, "正常"), (0.65, "偏难"), (0.001, "困难"), (0.0, "极限"))
+
+
+def reach_rate(kind, region):
+    """达成率：region 传地域全名或气候名都可以。"""
+    return REACH.get(kind, {}).get(REGIONS.get(region, region), 1.0)
+
+
+def difficulty(kind, region):
+    """难度档：查 DIFF_TIERS，界面与成就的唯一入口。"""
+    rate = reach_rate(kind, region)
+    for floor, word in DIFF_TIERS:
+        if rate >= floor:
+            return word
+    return DIFF_TIERS[-1][1]
+
+
+EFF_PER_POINT = 0.1        # 每点属性点 +10% 采集效率
+POINT_CAP = 1.0            # 点数加成上限（点数最多把效率翻一倍）
+LEVEL_EFF_START = 0.08     # 等级加成：前三级每级 +8%
+LEVEL_EFF_DECAY = 0.8      # 第四级起每级 ×0.8
+LEVEL_EFF_CAP = 5          # 达到该等级后不再增长（开花后停涨）
+FIT_FLOOR = 0.50           # 适配度保底：效率链路里 fit 压成 FIT_FLOOR+(1−FIT_FLOOR)×fit（待办4）
+SUN_HOT = 45               # 光能超过 45 就开始晒伤（连续扣，不再每 3 点才扣 1）
+BURN_RATE = 0.35  # 每超出 1 点扣 0.35 叶健康（不足 1 的零头累积到下周）
+# 品种耐晒系数（V6 第二步）：雨林原生植物自带遮阴保护，仙人掌几乎不怕晒，雪松居中
+SUN_TOLERANCE = {"绿萝": 0.75, "水稻": 0.60, "仙人掌": 0.30, "雪松": 0.40}
+BURN_PENALTY_CAP = 0.45    # 上周晒伤最多让本周光合打 55 折
+BURN_PENALTY_REF = 20.0    # 上周晒伤攒到 20 点就压满
+SUN_SATURATION = 50        # 光能超过此值，光合不再增加（多出来的光只是晒伤风险）
+WATER_ABSORB = 20  # 根 0 点时单次吸水上限
+NUTRIENT_ABSORB = 26       # 根 0 点时单次汲养上限
+WATER_DRAIN = (4, 8)       # 每周消耗体内水分
+SOIL_WATER_BASE = 80       # 土壤含水量环境平衡值（天气系统做好后由天气改写）
+SOIL_NUTRIENT_BASE = 75    # 土壤养分环境平衡值
+SOIL_REGEN = 0.2           # 每周向平衡值回归 20%
+SUN_REGEN = 0.40           # 每周向季节日照基准回归 40%（让晴天/雨天真的能拉开差距）
+NUTRIENT_PER_POINT = 6    # 多少体内养分换 1 点属性点
+# ---- 糖类与呼吸（第 3 点）----
+SUGAR_START = 12          # 开局糖类（相当于种子储能）
+SUGAR_PER_LIGHT = 0.15    # 每 1 点有效光可合成 0.15 糖
+SUGAR_COST_WATER = 1      # 每合成 1 糖消耗 1 点体内水
+SUGAR_COST_NUTRIENT = 1   # 每合成 1 糖消耗 1 点体内养分
+SUGAR_PER_GROWTH = 2        # 分配 1 糖 = 该器官 2 点成长值（V6 第二步：原先 1 点，开花要 150 周太久）
+RESP_BASE = 0.7           # 呼吸基础消耗（20℃ 时）
+RESP_STOCK = 0.03         # 呼吸额外消耗：糖类存量的 3%
+RESP_Q10 = 10             # 温度每高 10℃，呼吸翻一倍
+STEM_TRANS_REF = 1.3      # 茎效率达到 1.3 时，糖类可全部运出
+ALLOC_PER_ORGAN = 12      # 单器官单次最多分配 12 糖
+CAP_BASE, CAP_PER_STEM = 80, 40   # 体内水/养分/糖类上限 = 80 + 40 × 茎效率
+SHIELD_FACTOR = 2          # 蒸腾 1 点水抵 2 点「高温」伤害（不抵晒伤、不结转）
+AP_PER_WEEK = 3            # 每周行动点：周内可做几件事
+AP_OUT = "行动点已用完（本周 3 点已花光），先结算本周"   # 行动点不足时的统一提示
+ALLOC_WEEK_TOTAL = 21      # 糖类分配每周总量上限（防止一周连升几级）
+HEAL_PASSIVE = 2           # 被动恢复：每周各器官 +2（余粮奖励，很小）
+HEAL_WATER_REQ = 40        # 拿到被动恢复的门槛：体内水 ≥40
+HEAL_SUGAR_REQ = 3         # 拿到被动恢复的门槛：糖类 ≥3
+HEAL_CMD_WATER = 3         # 「9 修护」每次耗 3 水
+HEAL_CMD_SUGAR = 3         # 「9 修护」每次耗 3 糖
+HEAL_CMD_BASE = 10         # 「9 修护」恢复 10 点健康
+HEAL_CMD_PER_ROOT = 2      # 每点根效率额外 +2 点
+HEAL_CMD_CAP = 20          # 单次修护恢复上限
+HEAL_CMD_LIMIT = 2         # 每周修护次数上限（不区分器官，合计 2 次）
+# ---- 承伤缩放：环境伤害随适配度调整，低适配度挨打更重 ----
+HAZARD_SCALE_BASE = 2.5    # 修正系数 = 2.5 − 适配度
+HAZARD_SCALE_MIN = 1.3     # 修正下限：适配度最高 1.2 时取到 1.3（矩阵内无更轻的档）
+HAZARD_SCALE_MAX = 2.2     # 修正上限：适配度最低 0.3 时取到 2.2
+CURL_SUN_FACTOR = 0.7      # 卷叶后本周有效光能折扣（光合/晒伤/耗水同降）
+CURL_EXTRA_COST = 0.15  # 卷叶当周额外损失的合成能力（叶片折叠挡住自己）
+TEMP_REGEN = 0.35          # 温度每周向「季节 + 天气」的目标值回归 35%（天气变化有过渡，不当周跳死）
+TEMP_MIN, TEMP_MAX = -50, 55   # 温度的物理限幅，防止极端天气叠加到荒谬值
+
+# ---- 果实机制（V5 第二组）：开花后结果，按三因子定品质，极品需抽签 ----
+FRUIT_MIN_LEVEL = 5        # 解锁条件：成长到「开花」（Lv5）
+FRUIT_WEEKS = 3            # 挂果期：连续 3 周
+FRUIT_COST_SUGAR = 0       # 结果不扣糖（糖是被「占用」在挂果期，不是被吃掉）
+FRUIT_COST_NUTRIENT = 15   # 一次性投入的养分
+FRUIT_COST_WATER = 12      # 一次性投入的水
+FRUIT_COST_SCALE = 1.15    # B1：第 n 颗果实的投入按 1.15 倍递增
+FRUIT_COST_SCALE_MAX = 1.5 # B1：递增封顶 1.5 倍，避免后期被自己的果实拖死
+FRUIT_KEEP_HEALTH = 70     # 挂果第 1 周要维持的叶健康
+FRUIT_KEEP_HEALTH_STEP = 5 # C1：第 2、3 周门槛各再加 5（70 / 75 / 80）
+FRUIT_KEEP_SUGAR = 25      # 挂果第 1 周要维持的糖库存（糖被果实占用，不能挪用）
+FRUIT_KEEP_SUGAR_STEP = 5  # C1：第 2、3 周门槛各再加 5（25 / 30 / 35）
+FRUIT_KEEP_WATER = 35      # 挂果期每周要维持的体内水（不递进）
+FRUIT_GATE_MODE = "ratio"  # A2 门槛口径："fixed" 固定值 / "ratio" 按上限比例
+FRUIT_GATE_SUGAR_RATIO = (0.15, 0.18, 0.21)   # 糖门槛 = 糖上限 × 比例（第 1~3 周）
+FRUIT_GATE_WATER_RATIO = 0.22                 # 水门槛 = 水上限 × 比例
+FRUIT_GATE_RATIO_STEP = 0.01                  # 每结出 1 颗，比例递增
+FRUIT_GATE_RATIO_STEP_MAX = 0.04               # 递增封顶（4 颗后不再涨）
+FRUIT_FAIL_HEALTH = 50     # 叶健康连续两周低于此值 → 本次结果失败
+FRUIT_WINTER_MONTHS = (12, 1, 2)   # C3：冬季月份不可挂果
+FRUIT_WINTER_EXEMPT = ("雪松",)    # C3：耐寒品种冬季照常挂果
+FRUIT_ABORT_REFUND = 0.5   # A4：中途放弃退还投入的 50%
+FRUIT_LIGHT_FULL = 44      # 有效光 ≥44 得 2 分（28~43 得 1 分）
+FRUIT_LIGHT_MID = 28
+FRUIT_HEALTH_FULL = 96     # 叶健康 ≥96 得 2 分（82~95 得 1 分）
+FRUIT_HEALTH_MID = 82
+FRUIT_SUGAR_FULL = 60      # 糖库存 ≥60 得 2 分（25~59 得 1 分）
+FRUIT_SUGAR_MID = 25
+FRUIT_GOLD_CHANCE_FULL = 0.25   # 三项全满（6 分）时的极品概率
+FRUIT_GOLD_CHANCE_NEAR = 0.12   # 差一档（5 分）时的极品概率
+FRUIT_CAP_BONUS = 5             # 优良果实：三条体内上限各 +5
+FRUIT_CAP_BONUS_MAX = 20        # 上限加成累计封顶
+FRUIT_EFF_BONUS = 0.03          # 极品果实：三器官效率各 +0.03
+FRUIT_EFF_BONUS_MAX = 0.15      # 效率加成累计封顶
+FRUIT_SUGAR_DRAIN = 4           # A1：挂果期每周真实消耗的糖（三周共 12）；判定与评分都事先完成
+SUN_WATER_REF = 55  # 光能等于此值时耗水维持 WATER_DRAIN 原值
+TEMP_TRANS_BASE = 20       # 蒸腾失水的温度基准：20℃ 时不额外加减
+TEMP_TRANS_SPAN = 40       # 温度每高 40℃ 失水翻倍；限幅 [0.6, 1.6] 替代气孔关闭
+# ---- 随机事件机制（V6.4）：给环境加不确定性，不叠加、可反制 --------
+EV_GUARD = 4                # 开局前几周不触发任何事件
+EV_BIG_LO, EV_BIG_HI = 30, 90   # 一条大事件结束后，隔多久才允许再掷大事件
+EV_BIG_ROLL = {"热带雨林": 0.022, "温带季风": 0.020, "温带草原": 0.020,
+               "热带稀树草原": 0.020, "温带高山": 0.018, "极地苔原": 0.016}
+TOL_DROUGHT = {"绿萝": 1.0, "仙人掌": 0.4, "水稻": 1.4, "雪松": 1.1}   # 耐旱：>1 易伤
+TOL_FLOOD = {"绿萝": 1.1, "仙人掌": 1.6, "水稻": 0.4, "雪松": 1.2}     # 耐涝
+TOL_BUG = {"绿萝": 1.0, "仙人掌": 1.2, "水稻": 1.1, "雪松": 0.9}       # 耐虫
+TOL_TABLE = {"drought": TOL_DROUGHT, "flood": TOL_FLOOD, "bug": TOL_BUG}
+# 储备折减：事件当周若体内水、糖都还充足，器官伤害打折（养护到位的植物扛得住）
+EV_SOAK_W, EV_SOAK_S, EV_SOAK_K = 65, 25, 0.6
+# 器官虚弱放大：最差的器官越残，事件伤害越重（不修护的植物雪上加霜）
+EV_WEAK_REF, EV_WEAK_A = 75, 0.8
+
+# ---- 露气机制（V7.6）：事件的反制资源，稀有、可透支 ----
+DEW_CAP = 4
+DEW_START = 2
+DEW_PREDICT_BIG = 1.0
+DEW_PREDICT_SMALL = 0.5
+DEW_SOAK_REWARD = 1.0          # 预防到位：落地当周三器官 ≥75
+DEW_SOAK_HEALTH = 75
+DEW_COUNTER_BIG = 4
+DEW_COUNTER_SMALL = {"虫潮": 2, "菌斑": 2, "落尘": 1, "地气": 1, "铁锈风": 1}
+DEW_COUNTER_DMG_MULT = 0.3
+DEW_SILENCE_WEEKS = 12
+DEW_SILENCE_W = 0.5
+DEW_OVERDRAW_MAX = 1           # 可临时超上限 1 点
+DEW_DEBT_WEAKEN_WEEKS = 4
+DEW_DEBT_WEAKEN = 0.33         # 光合与吸水效率 −33%
+DEW_REVEAL_COST = 1
+DEW_SWAP_COST = 2
+DEW_SWAP_GAIN = 6
+DEW_SWAP_PER_RUN = 3
+DEW_CLASS = {
+    "虫潮": "虫害", "蝗灾": "虫害", "菌斑": "病害",
+    "洪涝": "水患", "夜露": "水患",
+    "干旱": "干热", "落尘": "干热", "地气": "干热",
+    "长寒": "严寒", "灾厄": "严寒",
+    "铁锈风": "风与异象", "蜂群": "风与异象", "蜜露": "风与异象",
+    "沃土": "风与异象", "复苏": "风与异象", "月潮": "风与异象",
+    "沉默的访客": "风与异象",
+}
+DEW_COUNTER_FIX = {
+    "落尘": {"light": -5},
+    "地气": {"soil_w": -4, "soil_n": 12},
+    "铁锈风": {"drain": 1.0, "heal_rate": 1.0},
+    "洪涝": {"soil_lock": 60},
+    "干旱": {"drain": 1.1},
+    "蝗灾": {"sugar_w": 0},
+    "长寒": {"temp": -6},
+    "灾厄": {"light": -20, "drain": 1.1},
+}
+DEW_REVEAL_ONCE = {"蜜露": ("sugar", 6), "夜露": ("water", 8),
+                   "沃土": ("soil_n", 21), "复苏": ("both", 17)}
+
+# 大事件的权重矩阵（按气候；键缺失 = 该气候不会出现）
+EV_BIG_W = {
+    "洪涝": {"热带雨林": 2.0, "温带季风": 1.5, "温带草原": 1.0, "热带稀树草原": 0.5, "温带高山": 0.5},
+    "干旱": {"热带雨林": 0.3, "温带季风": 1.0, "温带草原": 4.0, "热带稀树草原": 5.0, "温带高山": 3.0, "极地苔原": 0.5},
+    "蝗灾": {"热带雨林": 0.3, "温带季风": 2.0, "温带草原": 3.0, "热带稀树草原": 4.0, "温带高山": 0.5},
+    "长寒": {"温带季风": 3.0, "温带草原": 2.0, "热带稀树草原": 0.3, "温带高山": 4.0, "极地苔原": 5.0},
+    "沃土": {"热带雨林": 1.5, "温带季风": 1.5, "温带草原": 1.5, "热带稀树草原": 1.5, "温带高山": 1.5, "极地苔原": 1.5},
+    "灾厄": {"热带雨林": 1.0, "温带季风": 1.0, "温带草原": 1.0, "热带稀树草原": 1.0, "温带高山": 1.0, "极地苔原": 1.0},
+}
+
+# 事件定义：tier 小/大/隐藏；dur 持续周数；pre 前兆周数（占真空期）
+# light/temp 直接改环境目标；drain 失水倍率；soil_lock 土壤水锁定值；
+# soil_n / soil_w 每周土壤增减；soil_n_once / soil_w_once 生效当周一次性；
+# water 每周补水；sugar 一次性；sugar_w 每周糖耗；
+# health {器官: (数值, 抗性键)}；curl_half 卷叶减半；wet_double 水≥该值时伤害加倍；
+# heal_abs 每周回复；cap 临时上限；gate 开果门槛倍率；score 评分加分；gift_fruit 赠果
+EVENTS = {
+    "虫潮": {"tier": "small", "dur": (2, 3), "pre": 2, "seasons": ("春", "夏"),
+             "w": 20, "cm": {"温带季风": 1.5, "温带草原": 1.5, "热带雨林": 1.2},
+             "health": {"叶": (2.0, "bug")}, "curl_half": True},
+    "菌斑": {"tier": "small", "dur": (3, 3), "pre": 3, "seasons": ("春", "夏", "秋"),
+             "w": 8, "cm": {"热带雨林": 3.0, "温带季风": 2.0},
+             "health": {"茎": (1.5, None)}, "wet_double": 70},
+    "蜜露": {"tier": "small", "dur": (1, 1), "pre": 2, "seasons": ("春",),
+             "w": 12, "sugar": 4},
+    "夜露": {"tier": "small", "dur": (2, 2), "pre": 1, "seasons": ("夏", "秋"),
+             "w": 12, "cm": {"热带雨林": 1.5, "热带稀树草原": 0.5}, "water": 4},
+    "落尘": {"tier": "small", "dur": (2, 2), "pre": 3, "seasons": ("春", "秋"),
+             "w": 8, "light": -15, "soil_n": 12},
+    "蜂群": {"tier": "small", "dur": (1, 1), "pre": 2, "seasons": ("春",),
+             "w": 10, "gate": 0.9, "score": 1},
+    "地气": {"tier": "small", "dur": (2, 2), "pre": 2, "seasons": ("夏",),
+             "w": 10, "cm": {"温带草原": 3.0, "热带稀树草原": 2.0},
+             "soil_w": -14, "soil_n": 8},
+    "铁锈风": {"tier": "small", "dur": (2, 2), "pre": 3, "seasons": ("秋",),
+               "w": 10, "cm": {"温带高山": 3.0, "温带草原": 2.0},
+               "light": -10, "drain": 1.3, "heal_rate": 0.7},
+    "洪涝": {"tier": "big", "dur": (5, 5), "pre": 5, "seasons": ("夏", "秋"),
+             "light": -20, "soil_lock": 92, "soil_n": -8, "water": 8,
+             "health": {"根": (2.0, "flood"), "茎": (1.0, "flood")}},
+    "干旱": {"tier": "big", "dur": (5, 6), "pre": 5, "seasons": ("夏",),
+             "light": 12, "drain": 1.4, "soil_lock": 0,
+             "health": {"叶": (1.5, "drought")}},
+    "蝗灾": {"tier": "big", "dur": (3, 3), "pre": 4, "seasons": ("夏",),
+             "health": {"叶": (4.0, "bug")}, "sugar_w": -5, "curl_half": True},
+    "长寒": {"tier": "big", "dur": (4, 4), "pre": 4, "seasons": ("冬",),
+             "temp": -12},
+    "沃土": {"tier": "big", "dur": (3, 3), "pre": 2, "seasons": None,
+             "soil_n": 5, "cap": 5},
+    "灾厄": {"tier": "big", "dur": (2, 2), "pre": 6, "seasons": None,
+             "light": -40, "temp": -12, "drain": 1.4},
+    "复苏": {"tier": "special", "dur": (2, 2), "pre": 0, "seasons": None,
+             "light": 20, "soil_w_once": 12, "soil_n_once": 12, "heal_abs": 1.2},
+    "月潮": {"tier": "hidden", "dur": (3, 3), "pre": 2, "seasons": None,
+             "light": -10, "heal_abs": 1.0, "heal_organ": "叶", "score": 1},
+    "沉默的访客": {"tier": "hidden", "dur": (1, 1), "pre": 0, "seasons": None,
+                   "gift_fruit": True},
+}
+
+# 氛围文案：同一条事件备选多句，一轮之内不重复
+EV_TXT = {
+    "虫潮": ["叶背爬满了细小的黑点", "一碰叶片就飞起一层虫", "啃食声在夜里听得见",
+             "新叶还没展开就被啃掉一角", "叶面留下一层黏手的蜜"],
+    "菌斑": ["根颈上浮出一圈灰白", "茎上长了潮乎乎的斑", "气味像久放的面包",
+             "斑块边缘泛出灰紫色", "茎表摸上去发滑"],
+    "蜜露": ["叶尖挂着一滴黏亮的东西", "空气里有股甜味", "蚂蚁排着队往上爬",
+             "风把甜味吹得满院都是", "叶腋积了一小汪琥珀色的水"],
+    "夜露": ["入夜后叶面挂满水珠", "早上叶尖还在滴", "土面被露水浸软了",
+             "草叶压得弯下去", "石面上全是水痕"],
+    "落尘": ["远山看不见了", "天一直是脏的黄", "窗台积了一层细灰",
+             "叶面蒙上一层土黄", "呼吸里有沙粒感"],
+    "蜂群": ["有嗡嗡声，但看不见虫", "花器周围忽然热闹", "空气在轻轻震",
+             "半空悬着一小团黑影", "落在花上的东西毛茸茸的"],
+    "地气": ["土面早上结了一层白霜似的盐", "地表发烫，土却更干", "脚下的土在冒气",
+             "裂缝里钻出一股热气", "土色一夜变浅"],
+    "铁锈风": ["铁具上起了红点", "风里带着一股金属味", "叶缘被割出细口",
+               "迎风面发暗发涩", "细沙打在茎上作响"],
+    "洪涝": ["河水比往年浑", "院里漫过一层黑泥", "井水一天比一天高", "土腥气压得人喘不上气",
+             "水面浮着一层碎叶"],
+    "干旱": ["蝉声突然停了", "土面裂开细纹", "风里带着土腥", "脚下的地硬得像砖",
+             "正午的空气开始抖"],
+    "蝗灾": ["天边来了一片会动的云", "叶子上全是嚼痕", "落下来的时候像雨",
+             "空气里全是翅膀摩擦的声音", "只剩叶脉竖在那里"],
+    "长寒": ["风向转北，空气发脆", "水面一夜结冰", "呼出的气是白的",
+             "枝干冻得发脆响", "雪面硬得能走人"],
+    "沃土": ["土是暖的", "翻开土能看见细白的根", "地里有股新鲜的腥气",
+             "土色深了一层", "蚯蚓把土翻得松软"],
+    "灾厄": ["什么都慢了下来", "天光像被谁捂住", "连风都停了",
+             "远处的声响一起消失", "影子拖得又长又淡"],
+    "复苏": ["看不见的地方在动", "土里翻上来一股暖腥气", "枯枝上冒了个绿点",
+             "冻土下有了水声", "叶腋鼓出一点新芽"],
+    "月潮": ["夜里亮得不像话", "叶脉在月光下透出来", "影子比平时短",
+             "露水泛着银光", "整片林子安静得能听见汁液流动"],
+    "沉默的访客": ["有东西来过，但没留下痕迹", "叶下多了个不属于这里的东西",
+                   "土面有一小片被踩实的印子", "清晨的叶上多了一个牙印"],
+}
+
+# 前兆：三段递进，只出现在真空期末尾
+EV_OMEN = {
+    "虫潮": ["叶背有细小白点", "翻叶能看见虫卵", "虫卵开始发暗"],
+    "菌斑": ["根颈一圈潮痕", "潮痕扩成一片", "土面开始发黏"],
+    "蜜露": ["空气里有甜味", "叶尖发亮"],
+    "夜露": ["入夜后叶面挂水"],
+    "落尘": ["远山看不见了", "天色发黄", "窗台积灰"],
+    "蜂群": ["有嗡嗡声但没有虫", "花器周围有小黑点在飞"],
+    "地气": ["土面早上有盐霜", "盐霜连成片"],
+    "铁锈风": ["铁器上起了红点", "红点变多", "风里开始有金属味"],
+    "洪涝": ["河水比往年浑", "蚂蚁往高处搬", "井水漫上来了", "夜里听见水声"],
+    "干旱": ["蝉声突然停了", "土面裂开细纹", "风里带土腥"],
+    "蝗灾": ["天边有片云不太动", "那片云在变形状", "空气里有翅膀声"],
+    "长寒": ["风向转北", "早晚的霜厚了一层", "水面开始结薄冰"],
+    "沃土": ["土是暖的", "土里翻出细白的根"],
+    "灾厄": ["云压得很低", "光越来越灰", "连风都停了", "影子不见了"],
+    "月潮": ["夜里的月亮大得反常", "影子短得不对"],
+    "沉默的访客": ["有东西来过"],
+}
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+SAVE_DIR = os.path.join(_HERE, "存档")      # V7 多存档：三个槽位都放这里
+SAVE_PATH = (os.environ.get("植物养成存档")
+             or (os.path.join(SAVE_DIR, "存档1.json") if os.path.isdir(SAVE_DIR)
+                 else os.path.join(_HERE, "存档.json")))   # 存档文件；有 存档\ 目录时默认用槽 1
+SAVE_SCHEMA = 2            # 快照结构版本号：加/删字段时 +1，旧档据此静默兼容
+
+# 旧档缺字段的统一兜底表：from_snapshot 与 save_slots.migrate 共用这一份，
+# 不再在各处散落 d.get(键, 默认)。只用于「版本 < SAVE_SCHEMA」的旧档，
+# 当前版本缺字段仍然是坏档，不在这里补。
+SNAP_DEFAULTS = {
+    "待分配点数": lambda: 0,
+    "体内水分": lambda: 0.0,
+    "体内养分": lambda: 0.0,
+    "土壤含水量": lambda: 0.0,
+    "土壤养分": lambda: 0.0,
+    "环境光": lambda: 0.0,
+    "温度": lambda: 20.0,
+    "温度锁": lambda: None,
+    "温度已初始化": lambda: True,
+    "本周天气": lambda: "晴",
+    "本周危害": list,
+    "卷叶": lambda: False,
+    "护盾": lambda: 0,
+    "本周汲养": dict,
+    "本周修护次数": lambda: 0,
+    "糖类": lambda: SUGAR_START,
+    "晒伤零头": lambda: 0.0,
+    "上周晒伤": lambda: 0.0,
+    "挂果": lambda: None,
+    "挂果剩周": lambda: 0,
+    "挂果光": list,
+    "挂果健康": list,
+    "挂果违约": lambda: 0,
+    "挂果低健康": lambda: 0,
+    "挂果放弃周": lambda: 0,
+    "果实总数": lambda: 0,
+    "果实图鉴": dict,
+    "果实上限加成": lambda: 0,
+    "果实效率加成": lambda: 0.0,
+    "本周事件": lambda: None,
+    "事件文案": lambda: "",
+    "小事件待发": lambda: None,
+    "大事件待发": lambda: None,
+    "大事件冷却": lambda: 0,
+    "已见事件": list,
+    "连续卷叶": lambda: 0,
+    "待复苏": lambda: False,
+    "露气": lambda: DEW_START,
+    "预判": lambda: None,
+    "预判目标": lambda: None,
+    "事件静默": dict,
+    "换糖次数": lambda: 0,
+    "露气欠债": lambda: 0,
+    "削弱剩余周": lambda: 0,
+    "已反制事件": lambda: None,
+}
+
+
+def _fill_defaults(d):
+    """按 SNAP_DEFAULTS 补缺字段，返回新字典（不改原对象）"""
+    out = dict(d)
+    for k, make in SNAP_DEFAULTS.items():
+        if k not in out:
+            out[k] = make()
+    return out
+DEX_PATH = os.path.join(_HERE, "图鉴.json")  # 果实图鉴（跨存档累积：4 品种 × 3 品质 = 12 格）
+FRUIT_QUALITIES = ("普通", "优良", "极品")   # 品质档位；加品质只需在这里追加
+DEX_TOTAL = len(KINDS) * len(FRUIT_QUALITIES)   # 图鉴总格数：品种 × 品质，随上面两者自动变
+
+def load_fruit_dex():
+    """读全局图鉴；没有文件就返回空表（所有格全 0）"""
+    dex = {k: {q: 0 for q in FRUIT_QUALITIES} for k in KINDS}
+    done = False
+    try:
+        with open(DEX_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        for k in KINDS:
+            for q in FRUIT_QUALITIES:
+                dex[k][q] = int((data.get(k) or {}).get(q, 0))
+        done = bool(data.get("集齐", False))
+    except (OSError, ValueError, TypeError):
+        pass
+    return dex, done
+
+def save_fruit_dex(dex, done):
+    """写全局图鉴；写失败不影响游戏（只在下次启动少一条记录）"""
+    data = {k: dict(v) for k, v in dex.items()}
+    data["集齐"] = bool(done)
+    try:
+        with open(DEX_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+
+# ---------------- 成就机制（V7.9 · 待办 3） ----------------
+# 定位：只记录、只展示，不给任何数值加成；跨存档累计，删档不删成就。
+# 文件：程序\成就.json（与 图鉴.json 同目录）；缺文件/坏文件一律当空表，不抛。
+ACH_PATH = os.path.join(_HERE, "成就.json")
+ACH_CLIMATES = tuple(REGIONS[r] for r in REGIONS)          # 6 气候：按 REGIONS 声明顺序
+ACH_TIER_STAR = {"正常": 1, "偏难": 2, "困难": 3, "极限": 4}
+# 7 个称号：名字 → 星 / 条件（条件同时用于称号卡与规则文本，唯一出处）
+ACH_TITLES = {
+    "初绽":     {"星": 1, "条件": "首次把任意一株养到 Lv5（开花）"},
+    "园艺家":   {"星": 2, "条件": "集齐 4 品种 × 3 品质共 12 格果实图鉴"},
+    "硕果累累": {"星": 2, "条件": "同一株一生内结出 5 颗果实"},
+    "速成花开": {"星": 3, "条件": "第 120 周内（含）把一株养到 Lv5"},
+    "绝境求生": {"星": 4, "条件": "在难度「困难」或「极限」的组合存活到第 240 周"},
+    "极地之花": {"星": 4, "条件": "非雪松品种在极地苔原养到 Lv5"},
+    "全局适应": {"星": 4, "条件": "集齐 24 格地域征服（4 品种 × 6 气候）"},
+}
+ACH_TITLE_ORDER = tuple(ACH_TITLES)
+ACH_FAST_WEEK = 120        # 速成花开：第 120 周内（含）
+ACH_SURVIVE_WEEK = 240     # 绝境求生：存活到第 240 周
+ACH_FRUIT_TOTAL = 5        # 硕果累累：单株一局 5 颗
+ACH_CONQUER_TOTAL = len(KINDS) * len(ACH_CLIMATES)         # 24 格
+ACH_STAR_TOTAL = sum(ACH_TIER_STAR[difficulty(k, c)]       # 24 格星数合计（36★）
+                     for k in KINDS for c in ACH_CLIMATES)
+ACH_NEW = []               # 新解锁队列：界面 _drain_ach() 取走即清，不落盘
+
+
+def _ach_empty():
+    return {"版本": 1, "征服": {}, "称号": {}}
+
+
+def load_achievements():
+    """读成就表；没有/坏文件 → 空表（不抛，同 load_fruit_dex 口径；只认表内合法格）"""
+    out = _ach_empty()
+    try:
+        with open(ACH_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return out
+    if not isinstance(data, dict):
+        return out
+    conq = data.get("征服")
+    if isinstance(conq, dict):
+        for kind in KINDS:
+            row = conq.get(kind)
+            if not isinstance(row, dict):
+                continue
+            for clim in ACH_CLIMATES:
+                rec = row.get(clim)
+                if isinstance(rec, dict) and isinstance(rec.get("周"), (int, float)) \
+                        and not isinstance(rec.get("周"), bool) and isinstance(rec.get("日期"), str):
+                    out["征服"].setdefault(kind, {})[clim] = {
+                        "周": int(rec["周"]), "日期": rec["日期"]}
+    titles = data.get("称号")
+    if isinstance(titles, dict):
+        for name in ACH_TITLES:
+            rec = titles.get(name)
+            if isinstance(rec, dict) and isinstance(rec.get("日期"), str):
+                out["称号"][name] = {"日期": rec["日期"]}
+    return out
+
+
+def save_achievements(data):
+    """写成就表；写失败静默，不打断游戏（同 save_fruit_dex 口径）"""
+    try:
+        with open(ACH_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except OSError:
+        return False
+    return True
+
+
+def _ach_today():
+    import datetime
+    return datetime.date.today().isoformat()
+
+
+def ach_unlock(data, name, date=None):
+    """授称号（幂等：已有 → 不改、不推队列、返回 False）"""
+    if name not in ACH_TITLES or name in data["称号"]:
+        return False
+    d = date if date is not None else _ach_today()
+    data["称号"][name] = {"日期": d}
+    ACH_NEW.append({"类型": "称号", "名": name, "星": ACH_TITLES[name]["星"], "周": 0})
+    save_achievements(data)
+    return True
+
+
+def ach_conquer(data, kind, climate, week, date=None, quiet=False):
+    """记一格地域征服（幂等：已有 → 不覆盖首次周数、不推队列）；集齐 24 格自动授「全局适应」"""
+    if kind not in KINDS or climate not in ACH_CLIMATES:
+        return False
+    row = data["征服"].setdefault(kind, {})
+    if climate in row:
+        return False
+    d = date if date is not None else _ach_today()
+    row[climate] = {"周": int(week), "日期": d}
+    if not quiet:
+        ACH_NEW.append({"类型": "征服", "名": kind, "气候": climate,
+                        "星": ACH_TIER_STAR[difficulty(kind, climate)], "周": int(week)})
+    save_achievements(data)
+    _ach_check_all(data)
+    return True
+
+
+def _ach_check_all(data):
+    """集齐 24 格 → 全局适应（幂等）"""
+    if sum(len(v) for v in data["征服"].values()) >= ACH_CONQUER_TOTAL:
+        return ach_unlock(data, "全局适应")
+    return False
+
+
+def ach_flower(p):
+    """到 Lv5（开花）时调：记征服格 + 初绽 / 速成花开 / 极地之花（只读字段，不改数值）"""
+    data = load_achievements()
+    wk = int(getattr(p, "_week", 1) or 1)
+    kind, clim = p._kind, p._climate
+    ach_conquer(data, kind, clim, wk)
+    ach_unlock(data, "初绽")
+    if wk <= ACH_FAST_WEEK:
+        ach_unlock(data, "速成花开")
+    if clim == "极地苔原" and kind != "雪松":
+        ach_unlock(data, "极地之花")
+
+
+def ach_fruit(p):
+    """结算出果后调：第 5 颗 → 硕果累累；图鉴集齐 → 园艺家"""
+    data = load_achievements()
+    if int(getattr(p, "_fruit_count", 0)) >= ACH_FRUIT_TOTAL:
+        ach_unlock(data, "硕果累累")
+    if getattr(p, "_fruit_dex_done", False):
+        ach_unlock(data, "园艺家")
+
+
+def ach_week(p, clock):
+    """每周结算末尾（未枯死时）调：存活到第 240 周且难度 困难/极限 → 绝境求生"""
+    if p.is_dead or int(clock.week) < ACH_SURVIVE_WEEK:
+        return
+    if difficulty(p._kind, p._region) in ("困难", "极限"):
+        ach_unlock(load_achievements(), "绝境求生")
+
+
+def ach_stats(data=None):
+    """(已得称号数, 称号总数, 已征服格数, 总格数, 已得星数, 总星数)；星数只算 24 格"""
+    d = data if data is not None else load_achievements()
+    tn = len(d["称号"])
+    cn = sum(len(v) for v in d["征服"].values())
+    sn = sum(ACH_TIER_STAR[difficulty(k, c)] for k, row in d["征服"].items()
+             for c in row if k in KINDS and c in ACH_CLIMATES)
+    return tn, len(ACH_TITLES), cn, ACH_CONQUER_TOTAL, sn, ACH_STAR_TOTAL
+
+
+def ach_bootstrap():
+    """旧档补记（启动跑一次）：只补有把握的，不推提示队列，无变化不建文件"""
+    data = load_achievements()
+    changed = False
+    _dex, done = load_fruit_dex()
+    if done and "园艺家" not in data["称号"]:
+        data["称号"]["园艺家"] = {"日期": _ach_today()}
+        changed = True
+    for i in (1, 2, 3):
+        fp = os.path.join(SAVE_DIR, "存档%d.json" % i)
+        try:
+            with open(fp, encoding="utf-8") as f:
+                snap = json.load(f)
+        except (OSError, ValueError, TypeError):
+            continue
+        if not isinstance(snap, dict):
+            continue
+        kind = snap.get("品种")
+        region = snap.get("地域", "")
+        if kind not in KINDS or region not in REGIONS:
+            continue
+        clim = REGIONS[region]
+        lv = int(snap.get("等级", 0) or 0)
+        wk = int(snap.get("周数", 1) or 1)
+        if lv >= FRUIT_MIN_LEVEL:
+            row = data["征服"].setdefault(kind, {})
+            if clim not in row:
+                row[clim] = {"周": wk, "日期": "—"}
+                changed = True
+            if "初绽" not in data["称号"]:
+                data["称号"]["初绽"] = {"日期": _ach_today()}
+                changed = True
+            if clim == "极地苔原" and kind != "雪松" and "极地之花" not in data["称号"]:
+                data["称号"]["极地之花"] = {"日期": _ach_today()}
+                changed = True
+        if int(snap.get("果实总数", 0) or 0) >= ACH_FRUIT_TOTAL and "硕果累累" not in data["称号"]:
+            data["称号"]["硕果累累"] = {"日期": _ach_today()}
+            changed = True
+        hl = snap.get("健康") or {}
+        try:
+            alive = bool(hl) and all(float(v) > 0 for v in hl.values())
+        except (TypeError, ValueError):
+            alive = False
+        if (alive and wk >= ACH_SURVIVE_WEEK
+                and difficulty(kind, region) in ("困难", "极限")
+                and "绝境求生" not in data["称号"]):
+            data["称号"]["绝境求生"] = {"日期": _ach_today()}
+            changed = True
+    if sum(len(v) for v in data["征服"].values()) >= ACH_CONQUER_TOTAL and "全局适应" not in data["称号"]:
+        data["称号"]["全局适应"] = {"日期": _ach_today()}
+        changed = True
+    if changed:
+        save_achievements(data)
+    return changed
+
+
+def clamp(v, lo=0, hi=100):
+    return max(lo, min(hi, v))
+
+def ask(prompt):
+    """统一的输入入口：输入流结束时打印提示并正常退出，不让 traceback 崩到玩家脸上"""
+    try:
+        return input(prompt)
+    except EOFError:
+        print("\n（输入结束，自动退出）")
+        raise SystemExit
+
+def bar(v, width=10):
+    filled = int(v / 100 * width)
+    return "█" * filled + "·" * (width - filled)
+
+class Clock:
+    def __init__(self):
+        self._week = 1
+    def advance(self):
+        self._week += 1
+    @property
+    def week(self):
+        return self._week
+    @property
+    def year(self):
+        return (self._week - 1) // 48 + 1
+    @property
+    def season(self):
+        return SEASONS[((self._week - 1) // 12) % 4]
+    @property
+    def month(self):
+        return ((self._week - 1) // 4) % 12 + 1
+    def __str__(self):
+        return f"第{self.year}年 {self.season}季 {self.month}月 · 第{self.week}周"
+
+class Plant:
+    def __init__(self, kind="绿萝", region="亚洲温带季风"):
+        self._kind = kind
+        self._region = region
+        self._climate = REGIONS[region]
+        self._fit = KINDS[kind]["fit"][self._climate]
+        self._water = 50
+        self._nutrient = 20
+        self._soil_water = 60.0      # float 存储，可收敛到目标值
+        self._soil_nutrient = 70.0
+        self._ambient_sun = 55.0
+        self._temp = 18.0
+        self._weather = "晴"          # 本周天气
+        self._weather_lock = None     # 随机事件可锁定天气（None = 不锁）
+        self._temp_lock = None        # 随机事件可锁死温度：锁住当周直接采用该值，跳过回归
+        self._temp_seeded = False     # 首周直接落到目标温度，不从 18℃ 慢慢爬
+        self._hazards = []            # 本周生效的环境危害名
+        self._death_cause = ([], "")  # 死亡时的（归零器官, 主要原因）
+        self._level = 0                                  # 成长等级
+        self._week = 1                                   # 当前周数（成就记首次周数，不进存档 V7.9）
+        self._ogrowth = {"根": 0.0, "茎": 0.0, "叶": 0.0}  # 三器官各自的成长值
+        self._health = {"根": 100.0, "茎": 100.0, "叶": 100.0}   # float 存储，界面显示取整
+        self._invest = {"根": 0, "茎": 0, "叶": 0}
+        self._points = 0
+        self._absorbed = 0
+        self._sugar = SUGAR_START      # 糖类库存（光合产物）
+        self._ap = AP_PER_WEEK         # 本周剩余行动点
+        self._alloc_used = 0           # 本周已分配的糖
+        self._shield = 0              # 本周蒸腾攒下的护盾（只抵高温）
+        self._curled = False          # 本周是否卷叶（tick 末尾复位）
+        self._burn_carry = 0.0        # 晒伤不足 1 点的零头，累积到下周
+        self._burn_last = 0.0         # 上周实际被晒掉的叶健康（用来压本周光合）
+        self._heal_water_ref = 0      # 周初（= 上周界面显示）的体内水分，只给自愈门槛用
+        self._heal_sugar_ref = 0      # 周初的糖类，只给自愈门槛用
+        self._healed = set()          # 本周已修护过的器官（同器官一周一次）
+        self._heal_cmd_used = 0       # 本周已用掉的修护次数（合计上限 HEAL_CMD_LIMIT）
+        self._fruit = None            # 挂果中的状态（None = 没在结果）
+        self._fruit_left = 0          # 挂果还剩几周
+        self._fruit_light = []        # 挂果期每周的有效光（用来算品质）
+        self._fruit_health = []       # 挂果期每周的叶健康
+        self._fruit_bad = 0           # 挂果期条件没达标的周数（每周降一档）
+        self._fruit_low = 0           # 叶健康连续低于失败线的周数
+        self._fruit_abort_week = 0    # 上次放弃挂果的周次（当周禁止再开新果）
+        self._fruit_count = 0         # 已结出的果实总数（决定下一次投入倍率）
+        self._fruit_log = {q: 0 for q in FRUIT_QUALITIES}
+        self._fruit_dex, self._fruit_dex_done = load_fruit_dex()
+        self._fruit_cap_bonus = 0     # 优良果实带来的上限加成
+        self._fruit_eff_bonus = 0.0   # 极品果实带来的效率加成
+        self._fruit_msg = ""          # 结算时的果实播报（main 打印）
+        # ---- 随机事件状态 ----
+        self._ev = None               # 正在生效的事件 {"名": str, "剩": int}
+        self._dew = DEW_START         # 露气：事件的反制资源（全局，不分器官）
+        self._pred = None             # 玩家提交的预判类别
+        self._pred_target = None      # 该预判对应的待生效事件名
+        self._ev_mute = {}            # {事件名: 剩余静默周数}
+        self._ev_eff = None           # 当前事件的生效参数副本（反制只改这里）
+        self._countered = None        # 已反制的事件名
+        self._revealed = None         # 已领取的事件名
+        self._swap_event = None       # 已换糖的事件名
+        self._swaps = 0               # 本局换糖次数
+        self._dew_debt = 0            # 欠债点数
+        self._debt_weeks = 0          # 削弱剩余周数
+        self._sm_next = None          # 已排定、等生效的小事件 {"名", "gap"}
+        self._bg_next = None          # 已排定、等生效的大事件 {"名", "gap"}
+        self._bg_cd = 0               # 距下一次大事件可以掷骰还有几周
+        self._ev_seen = set()         # 本局已见过的事件（图鉴谜面解锁）
+        self._ev_log = []             # 本周事件播报（main / 界面读取）
+        self._ev_txt = ""             # 当前事件的氛围文案
+        self._ev_txt_hist = {}        # 每条事件最近用过的文案（避免连续重复，不入存档）
+        self._curl_streak = 0         # 连续卷叶周数（月潮的解锁条件）
+        self._revive_need = False     # 刚结束灾厄，下一次大事件必须是复苏
+    @property
+    def kind(self): return self._kind
+    @property
+    def region(self): return self._region
+    @property
+    def climate(self): return self._climate
+    @property
+    def fit(self): return self._fit
+    @property
+    def water(self): return self._water
+    @property
+    def nutrient(self): return self._nutrient
+    @property
+    def water_cap(self):                    # 体内水/养分/糖类的上限由茎决定
+        ev_cap = self.ev_get("cap", 0)
+        return round(CAP_BASE + CAP_PER_STEM * self.eff("茎") + self._fruit_cap_bonus + ev_cap)
+    @property
+    def nutrient_cap(self): return self.water_cap
+    @property
+    def sugar_cap(self): return self.water_cap
+    @property
+    def sugar(self): return self._sugar
+    @property
+    def dew(self): return self._dew
+    @property
+    def dew_cap(self): return DEW_CAP
+    @property
+    def ap(self): return self._ap
+    @property
+    def soil_water(self): return round(self._soil_water)
+    @property
+    def soil_nutrient(self): return round(self._soil_nutrient)
+    @property
+    def sun(self): return round(self._ambient_sun)          # 环境光：外面有多少光
+    @property
+    def burn_penalty(self):
+        """上周晒伤带来的光合折扣（0~45%，上周晒 9 点即封顶）"""
+        return min(BURN_PENALTY_CAP, self._burn_last / BURN_PENALTY_REF)
+
+    @property
+    def sun_eff(self):                                      # 有效光：叶片实际截获（卷叶打折）
+        return round(self._ambient_sun * (CURL_SUN_FACTOR if self._curled else 1))
+    @property
+    def weather(self): return self._weather
+    @property
+    def hazards(self): return list(self._hazards)
+    @property
+    def death_cause(self): return self._death_cause
+    @property
+    def temp(self): return round(self._temp)                # 显示取整，内部计算仍用浮点
+    @property
+    def level(self): return self._level
+    @property
+    def ogrowth(self): return dict(self._ogrowth)
+    @property
+    def level_need(self):
+        """本级升下一级所需的器官成长值：Lv0=20, Lv1=30, Lv2=40..."""
+        return LEVEL_BASE + LEVEL_STEP * self._level
+    @property
+    def points(self): return self._points
+    @property
+    def invest(self): return dict(self._invest)
+    @property
+    def health(self): return dict(self._health)
+    def level_rate(self):
+        """等级带来的效率加成：前三级等差、之后等比衰减、Lv5 封顶"""
+        total = 0.0
+        for lv in range(1, min(self._level, LEVEL_EFF_CAP) + 1):
+            total += LEVEL_EFF_START if lv <= 3 else LEVEL_EFF_START * LEVEL_EFF_DECAY ** (lv - 3)
+        return total
+
+    def eff(self, organ):
+        point_rate = min(POINT_CAP, EFF_PER_POINT * self._invest[organ])
+        fe = FIT_FLOOR + (1.0 - FIT_FLOOR) * self._fit
+        return fe * (1 + point_rate + self.level_rate()) + self._fruit_eff_bonus
+    @property
+    def stage(self):
+        """阶段由成长等级派生：0 种子 / 1~2 幼苗 / 3~4 成株 / 5+ 开花"""
+        if self._level >= 5:
+            return "开花"
+        if self._level >= 3:
+            return "成株"
+        if self._level >= 1:
+            return "幼苗"
+        return "种子"
+    @property
+    def injured(self):
+        return [k for k, v in self._health.items() if v < 60]
+    @property
+    def is_dead(self):
+        return any(v <= 0 for v in self._health.values())
+
+    def absorb_water(self):
+        if self._ap <= 0:
+            return AP_OUT
+        take = int(min(self._soil_water,
+                       round(WATER_ABSORB * self.eff("根") * self._dew_weak())))
+        room = max(0, self.water_cap - self._water)
+        real = int(min(take, room))
+        if real <= 0:
+            return f"体内水分已满（上限 {self.water_cap}），无法再吸水"
+        if not self._use_ap():
+            return "行动点已用完（本周 3 点已花光），先结算再吸水"
+        self._soil_water -= real
+        self._water += real
+        tail = "（体内装不下更多）" if real < take else ""
+        return f"根吸收水分 +{real}{tail}（土壤剩 {self.soil_water}）"
+
+    def absorb_nutrient(self):
+        if self._ap <= 0:
+            return AP_OUT
+        take = int(min(self._soil_nutrient, round(NUTRIENT_ABSORB * self.eff("根"))))
+        room = max(0, self.nutrient_cap - self._nutrient)
+        real = int(min(take, room))
+        if real <= 0:
+            return f"体内养分已满（上限 {self.nutrient_cap}），无法再汲取"
+        if not self._use_ap():
+            return "行动点已用完（本周 3 点已花光），先结算再汲取"
+        self._soil_nutrient -= real
+        self._nutrient += real
+        self._absorbed += real
+        tail = "（体内装不下更多）" if real < take else ""
+        return f"根汲取养分 +{real}{tail}（土壤剩 {self.soil_nutrient}）"
+
+    def curl_leaf(self):
+        self._curled = True
+        return (f"卷叶自保：本周有效光 {self.sun} → {self.sun_eff}"
+                f"（光合、耗水同降 30%，叶子少挨晒）")
+
+    def transpire(self, amount):
+        if self._ap <= 0:
+            return AP_OUT
+        amount = int(amount)
+        if amount <= 0:
+            return "蒸腾水量必须是正整数"
+        if amount > self._water:
+            return (f"体内水分不足（现有 {round(self._water)}，本次需 {amount}），"
+                    f"蒸腾未执行，不扣行动点")
+        if not self._use_ap():
+            return "行动点已用完（本周 3 点已花光），先结算再蒸腾"
+        self._water = clamp(self._water - amount)
+        shield = round(amount * SHIELD_FACTOR * self.eff("叶"))
+        self._shield += shield
+        return (f"蒸腾 {amount} 点水 → 本周护盾 {self._shield} 点，"
+                f"只抵「高温」伤害（叶效率 {self.eff('叶'):.2f}，不结转）")
+
+    def heal_organ(self, organ):
+        """9 修护：花水与糖，把一个器官的健康拉回来（同器官一周一次）"""
+        if self._ap <= 0:
+            return AP_OUT
+        if organ not in ORGANS:
+            return "器官不存在"
+        if organ in self._healed:
+            return f"本周已经修护过{organ}休息一下，下周再来"
+        if self._heal_cmd_used >= HEAL_CMD_LIMIT:
+            return (f"本周修护次数已用完（上限 {HEAL_CMD_LIMIT} 次/周），"
+                    f"下周再来")
+        if self._water < HEAL_CMD_WATER or self._sugar < HEAL_CMD_SUGAR:
+            return (f"修护要 {HEAL_CMD_WATER} 水 + {HEAL_CMD_SUGAR} 糖"
+                    f"（现有 {self.water} 水、{self.sugar} 糖），不够")
+        if self._health[organ] >= 100:
+            return f"{organ}已经很健康（100），不用修护"
+        if not self._use_ap():
+            return "行动点已用完（本周 3 点已花光），先结算再修护"
+        self._water = clamp(self._water - HEAL_CMD_WATER)
+        self._sugar = max(0, self._sugar - HEAL_CMD_SUGAR)
+        gain = min(HEAL_CMD_CAP, HEAL_CMD_BASE + HEAL_CMD_PER_ROOT * self.eff("根"))
+        gain *= self.ev_get("heal_rate", 1.0)          # 铁锈风：修护效果打七折
+        before = self._health[organ]
+        self._health[organ] = clamp(before + gain)
+        self._healed.add(organ)
+        self._heal_cmd_used += 1
+        if organ == "叶" and self._burn_last > 0:      # 修好叶片，晒伤拖累的光合也会跟着轻一半
+            self._burn_last *= 0.5
+        tail = "，晒伤拖累减半" if organ == "叶" else ""
+        return (f"修护{organ}：-{HEAL_CMD_WATER} 水 -{HEAL_CMD_SUGAR} 糖，"
+                f"健康 {round(before)} → {round(self._health[organ])}"
+                f"（根效率 {self.eff('根'):.2f}，本周还剩 "
+                f"{HEAL_CMD_LIMIT - self._heal_cmd_used} 次）{tail}")
+
+    @property
+    def fruit(self):
+        """挂果状态：None 或 {剩余周数, 已记录条件}"""
+        return self._fruit
+    @property
+    def fruit_log(self): return dict(self._fruit_log)
+    @property
+    def fruit_dex(self):
+        """品种×品质的收集表（4 品种 × 3 品质 = 12 格）"""
+        return {k: dict(v) for k, v in self._fruit_dex.items()}
+    def fruit_dex_count(self):
+        """已收集的格数（某品种某品质结出过至少一颗即算一格）"""
+        return sum(1 for v in self._fruit_dex.values() for n in v.values() if n > 0)
+    def fruit_dex_complete(self):
+        """是否集齐：每个品种的每一种品质都结出过至少一颗（品种数 × 品质数 全解锁）"""
+        return all(self._fruit_dex.get(k, {}).get(q, 0) > 0
+                   for k in KINDS for q in FRUIT_QUALITIES)
+    @property
+    def fruit_bonus(self):
+        return (self._fruit_cap_bonus, round(self._fruit_eff_bonus, 2))
+    @property
+    def fruit_msg(self):
+        msg, self._fruit_msg = self._fruit_msg, ""
+        return msg
+
+    def fruit_cost(self):
+        """本次结果的投入：每多结一颗按 FRUIT_COST_SCALE 递增（B1：1.15 倍、封顶 1.5 倍）"""
+        scale = min(FRUIT_COST_SCALE_MAX, FRUIT_COST_SCALE ** self._fruit_count)
+        return (round(FRUIT_COST_SUGAR * scale), round(FRUIT_COST_NUTRIENT * scale),
+                round(FRUIT_COST_WATER * scale))
+
+    def fruit_week_index(self):
+        """当前处于挂果期的第几周（1 ~ 3）"""
+        return max(1, min(FRUIT_WEEKS, FRUIT_WEEKS - self._fruit_left + 1))
+
+    def fruit_sugar_need_at(self, k):
+        """第 k 周（k = 1～3）的糖库存门槛：固定值 25/30/35，或按糖上限比例（A2）"""
+        if FRUIT_GATE_MODE == "ratio":
+            ratio = (FRUIT_GATE_SUGAR_RATIO[k - 1]
+                     + min(FRUIT_GATE_RATIO_STEP_MAX, FRUIT_GATE_RATIO_STEP * self._fruit_count))
+            return max(1, round(self.sugar_cap * ratio * self.ev_get("gate", 1.0)))
+        return FRUIT_KEEP_SUGAR + (k - 1) * FRUIT_KEEP_SUGAR_STEP
+
+    def fruit_sugar_need(self):
+        """本周糖库存门槛"""
+        return self.fruit_sugar_need_at(self.fruit_week_index())
+
+    def fruit_water_need(self):
+        """本周体内水门槛：固定 35，或按水上限比例（A2）"""
+        if FRUIT_GATE_MODE == "ratio":
+            ratio = (FRUIT_GATE_WATER_RATIO
+                     + min(FRUIT_GATE_RATIO_STEP_MAX, FRUIT_GATE_RATIO_STEP * self._fruit_count))
+            return max(1, round(self.water_cap * ratio * self.ev_get("gate", 1.0)))
+        return FRUIT_KEEP_WATER
+
+    def fruit_health_need(self):
+        """本周的叶健康门槛：C1 递进 70 / 75 / 80"""
+        return FRUIT_KEEP_HEALTH + (self.fruit_week_index() - 1) * FRUIT_KEEP_HEALTH_STEP
+
+    def fruit_season_blocked(self, clock):
+        """C3 季节制：冬季（12、1、2 月）除耐寒品种外不可挂果"""
+        return clock.month in FRUIT_WINTER_MONTHS and self._kind not in FRUIT_WINTER_EXEMPT
+
+    def start_fruit(self, clock):
+        """F 结果：开花后投入资源，进入 3 周挂果期"""
+        if self._ap <= 0:
+            return AP_OUT
+        if self._level < FRUIT_MIN_LEVEL:
+            return f"还没开花（Lv{self._level}／需要 Lv{FRUIT_MIN_LEVEL}），现在结果只会浪费资源"
+        if self._fruit:
+            return f"已经有一颗在挂果（还剩 {self._fruit_left} 周），不能同时结两颗"
+        if self.fruit_season_blocked(clock):
+            return (f"现在是 {clock.month} 月（冬季），{self._kind}坐不住果；"
+                    f"除雪松外的品种要等到 3 月")
+        if self._fruit_abort_week == clock.week:      # A6：放弃当周不再开新果
+            return "本周已经放弃过一次挂果，同一周不再开新果（下周可再开）"
+        need = self.fruit_cost()
+        if (round(self._nutrient) < need[1] or round(self._water) < need[2]):    # 判定取面板值
+            return (f"结果需要 {need[1]} 养分 + {need[2]} 水，"
+                    f"现有 {round(self.nutrient)} 养分、{round(self.water)} 水，不够")
+        if not self._use_ap():
+            return "行动点已用完（本周 3 点已花光），先结算再结果"
+        self._nutrient = max(0.0, self._nutrient - need[1])   # 面板值判过时实值可能差不到 1，扣完不许为负
+        self._water = clamp(self._water - need[2])
+        self._fruit = {"投入": need}
+        self._fruit_left = FRUIT_WEEKS
+        self._fruit_light = []
+        self._fruit_health = []
+        self._fruit_bad = 0
+        self._fruit_low = 0
+        sug3 = "/".join(str(self.fruit_sugar_need_at(k)) for k in range(1, FRUIT_WEEKS + 1))
+        hl3 = "/".join(str(FRUIT_KEEP_HEALTH + i * FRUIT_KEEP_HEALTH_STEP) for i in range(FRUIT_WEEKS))
+        return (f"结果：-{need[1]} 养分 -{need[2]} 水，进入 {FRUIT_WEEKS} 周挂果期"
+                f"（糖不扣但每周要留够库存；门槛逐周递增：糖 {sug3}、叶 {hl3}、"
+                f"水 ≥{self.fruit_water_need()}）")
+
+    def abort_fruit(self, clock=None):
+        """X 放弃挂果：退还投入的 50%，本颗不计入果实与图鉴；当周禁止再开新果"""
+        if not self._fruit:
+            return "当前没有挂果，无需放弃"
+        if clock is not None:
+            self._fruit_abort_week = clock.week
+        need = self._fruit.get("投入") or (0, 0, 0)
+        back_n = round(need[1] * FRUIT_ABORT_REFUND)
+        back_w = round(need[2] * FRUIT_ABORT_REFUND)
+        self._nutrient = min(self.nutrient_cap, self._nutrient + back_n)
+        self._water = min(self.water_cap, self._water + back_w)
+        self._fruit = None
+        self._fruit_left = 0
+        self._fruit_light = []
+        self._fruit_health = []
+        self._fruit_bad = 0
+        self._fruit_low = 0
+        return (f"放弃挂果：退还 {back_n} 养分 + {back_w} 水（投入的 50%，受体内上限限制），"
+                f"本颗不计入果实与图鉴；本周不再开新果")
+
+    def _fruit_quality(self, score):
+        """按总分定档；5~6 分进入抽签，抽不中落回优良"""
+        if score >= 5:
+            chance = FRUIT_GOLD_CHANCE_FULL if score >= 6 else FRUIT_GOLD_CHANCE_NEAR
+            return ("极品" if random.random() < chance else "优良"), chance
+        if score >= 4:
+            return "优良", 0.0
+        return "普通", 0.0
+
+    def _settle_fruit(self, clock):
+        """挂果期结束：算三项得分 → 定档 → 给加成 → 记图鉴"""
+        prev = self._fruit_msg
+        # A1：有效光取三期均值（前两周的管理也算数）
+        lights = self._fruit_light or [min(self.sun_eff, SUN_SATURATION)]
+        light = sum(lights) / len(lights)
+        avg_health = sum(self._fruit_health) / max(1, len(self._fruit_health))
+        pts = 0
+        pts += 2 if light >= FRUIT_LIGHT_FULL else (1 if light >= FRUIT_LIGHT_MID else 0)
+        pts += 2 if avg_health >= FRUIT_HEALTH_FULL else (1 if avg_health >= FRUIT_HEALTH_MID else 0)
+        pts += 2 if round(self._sugar) >= FRUIT_SUGAR_FULL else (1 if round(self._sugar) >= FRUIT_SUGAR_MID else 0)
+        score = max(0, pts - self._fruit_bad) + self.ev_get("score")   # 蜂群/月潮：评分加一档
+        quality, chance = self._fruit_quality(score)
+        self._fruit_log[quality] += 1
+        self._fruit_dex[self._kind][quality] += 1
+        self._fruit_count += 1
+        medal = ""
+        if (not self._fruit_dex_done) and self.fruit_dex_complete():
+            self._fruit_dex_done = True
+            medal = f"　🏅 集齐 {len(KINDS)} 品种 × {len(FRUIT_QUALITIES)} 品质共 {DEX_TOTAL} 格图鉴：园艺家"
+        save_fruit_dex(self._fruit_dex, self._fruit_dex_done)
+        ach_fruit(self)              # 成就（V7.9）：第 5 颗 → 硕果累累；图鉴集齐 → 园艺家
+        extra = ""
+        if quality == "优良":
+            if self._fruit_cap_bonus < FRUIT_CAP_BONUS_MAX:
+                self._fruit_cap_bonus = min(FRUIT_CAP_BONUS_MAX, self._fruit_cap_bonus + FRUIT_CAP_BONUS)
+                extra = f"，体内上限 +{FRUIT_CAP_BONUS}（累计 +{self._fruit_cap_bonus}）"
+        elif quality == "极品":
+            if self._fruit_eff_bonus < FRUIT_EFF_BONUS_MAX - 1e-9:
+                self._fruit_eff_bonus = min(FRUIT_EFF_BONUS_MAX, self._fruit_eff_bonus + FRUIT_EFF_BONUS)
+                extra = f"，三器官效率 +{FRUIT_EFF_BONUS}（累计 +{round(self._fruit_eff_bonus, 2)}）"
+        self._fruit = None
+        chance_txt = f"（抽中概率 {chance:.0%}）" if chance else ""
+        self._fruit_msg = ((prev + "\n" if prev else "") +
+                           f"🍎 第 {clock.week} 周果实成熟：得分 {score}/6 {chance_txt} → "
+                           f"【{quality}】{extra}　图鉴 {self.fruit_dex_count()}/{DEX_TOTAL}"
+                           f"（{self._kind} 已收{'/'.join(q for q in FRUIT_QUALITIES if self._fruit_dex[self._kind].get(q))}）"
+                           f"{medal}")
+
+    def _tick_fruit(self, clock):
+        """挂果期每周推进：逐周门槛判定、记违约、连续低健康则失败、输出本周三盏灯（C2 可视化）"""
+        if not self._fruit:
+            return
+        wk = self.fruit_week_index()
+        sug = self.fruit_sugar_need()
+        hlth = self.fruit_health_need()
+        if self._health["叶"] < FRUIT_FAIL_HEALTH:
+            self._fruit_low += 1
+        else:
+            self._fruit_low = 0
+        if self._fruit_low >= 2:
+            if FRUIT_SUGAR_DRAIN:      # 中断当周照扣（挂果本身照耗糖）
+                self._sugar = max(0, self._sugar - FRUIT_SUGAR_DRAIN)
+            self._fruit = None
+            self._fruit_msg = "💔 挂果失败：叶健康连续两周低于 50，果实没坐住，投入的资源不退"
+            return
+        sugar_ok = round(self._sugar) >= sug          # 判定取面板显示的整数，与玩家所见一致
+        health_ok = self._health["叶"] >= hlth
+        water_ok = round(self._water) >= self.fruit_water_need()
+        season_ok = not self.fruit_season_blocked(clock)
+        if not (sugar_ok and health_ok and water_ok and season_ok):
+            self._fruit_bad += 1
+        self._fruit_light.append(min(self.sun_eff, SUN_SATURATION))
+        self._fruit_health.append(self._health["叶"])
+        lamp = lambda f: "●" if f else "○"
+        snap = (f"挂果第 {wk}/{FRUIT_WEEKS} 周：糖 {round(self._sugar)}/{sug} {lamp(sugar_ok)}　"
+                f"叶 {self._health['叶']}/{hlth} {lamp(health_ok)}　"
+                f"水 {round(self._water)}/{self.fruit_water_need()} {lamp(water_ok)}　"
+                f"季节 {lamp(season_ok)}　本周有效光 {min(self.sun_eff, SUN_SATURATION):.0f}")
+        if self._fruit_low == 1:      # A3：失败当周就提醒，不让玩家空等
+            snap += "\n　⚠ 本周叶健康低于 50：再低一周本颗即中断，投入不退"
+        self._fruit_msg = snap
+        self._fruit_left -= 1
+        if self._fruit_left <= 0:
+            self._settle_fruit(clock)      # 先用未扣糖的库存评分，再扣本周糖耗
+        if FRUIT_SUGAR_DRAIN:              # A1：判定与评分都用面板值，扣糖放在最后
+            self._sugar = max(0, self._sugar - FRUIT_SUGAR_DRAIN)
+
+    def _use_ap(self, cost=1):
+        """指令成功后统一在这里扣行动点：够就扣并返回 True，不够返回 False。
+        所有指令都必须「先校验成功、再调本方法、最后才改资源」，
+        这样指令失败时不会白扣行动点。"""
+        if self._ap <= 0:
+            return False
+        self._ap = max(0, self._ap - cost)
+        return True
+
+    def distribute(self, organ, n=1):
+        if self._ap <= 0:
+            return AP_OUT
+        if organ not in ORGANS:
+            return "无效器官：只能是 根/茎/叶"
+        n = int(n)
+        if n <= 0:
+            return "分配数量必须是正整数"
+        if self._points <= 0:
+            return "没有可分配的点数"
+        n = min(n, self._points)
+        if not self._use_ap():
+            return "行动点已用完（本周 3 点已花光），先结算再分配点数"
+        self._points -= n
+        self._invest[organ] += n
+        return f"把 {n} 点投入{organ}（{organ}效率 {self.eff(organ):.2f}）"
+
+    def movable_sugar(self):
+        """本周能运出多少糖：受茎效率限制"""
+        return int(self._sugar * min(1.0, self.eff("茎") / STEM_TRANS_REF))
+
+    def synergize_limit(self):
+        """本周光合最多能合成多少糖"""
+        limit = (min(self.sun_eff, SUN_SATURATION) * SUGAR_PER_LIGHT
+                 * self.eff("叶") * (self._health["叶"] / 100) * self._dew_weak())
+        if self._curled:
+            limit *= (1 - CURL_EXTRA_COST)
+        limit *= (1 - self.burn_penalty)          # 上周被晒伤，本周光合打折
+        if self._water < 40:
+            limit *= 0.5                     # 缺水时光合打 5 折
+        return min(limit, self._water / SUGAR_COST_WATER,
+                   self._nutrient / SUGAR_COST_NUTRIENT, self.sugar_cap - self._sugar)
+
+    def next_resp(self):
+        """本周结算时糖类被呼吸吃掉的数量（面板与命令行同一口径）"""
+        return round((RESP_BASE + self._sugar * RESP_STOCK)
+                     * 2 ** ((self.temp - 20) / RESP_Q10))
+
+    def synthesize(self, amount=None):
+        """光合作用（玩家命令）：水 + 养分 + 有效光 → 糖类"""
+        if self._ap <= 0:
+            return AP_OUT
+        limit = self.synergize_limit()
+        n = int(limit) if amount is None else int(min(amount, limit))
+        if n <= 0:
+            return "无法合成：光、水、养分不足或糖库已满"
+        if not self._use_ap():
+            return "行动点已用完（本周 3 点已花光），先结算再光合"
+        self._sugar += n
+        self._water -= n * SUGAR_COST_WATER
+        self._nutrient -= n * SUGAR_COST_NUTRIENT
+        return f"光合作用合成 {n} 糖（糖库 {self._sugar}／上限 {self.sugar_cap}）"
+
+    def allocate_sugar(self, amount, organ):
+        """运输分配（玩家命令）：糖 → 指定器官成长值"""
+        if self._ap <= 0:
+            return AP_OUT
+        if organ not in ORGANS:
+            return "无效器官：只能是 根/茎/叶"
+        movable = self.movable_sugar()
+        room = max(0, ALLOC_WEEK_TOTAL - self._alloc_used)
+        if room <= 0:
+            return f"本周分配额度已用完（每周合计上限 {ALLOC_WEEK_TOTAL} 糖）"
+        n = int(min(amount, movable, ALLOC_PER_ORGAN, room))
+        if n <= 0:
+            return f"可运出的糖不足（本周可运 {movable}，单器官每周上限 {ALLOC_PER_ORGAN}）"
+        if not self._use_ap():
+            return "行动点已用完（本周 3 点已花光），先结算再分配糖"
+        self._alloc_used += n
+        self._sugar -= n
+        self._ogrowth[organ] += n * SUGAR_PER_GROWTH
+        msg = f"运出 {n} 糖 → {organ}成长值 +{n * SUGAR_PER_GROWTH:.1f}"
+        if self.check_level_up():
+            msg += f"　⭐ 升级！Lv{self._level}（{self.stage}）"
+        return msg
+
+    def convert_nutrient(self, amount):
+        """体内养分 → 属性点（只扣整份，余数留体内）。成长值只能靠分配糖类获得。"""
+        if self._ap <= 0:
+            return AP_OUT
+        amount = int(clamp(amount, 0, self._nutrient))
+        gain = amount // NUTRIENT_PER_POINT
+        if gain <= 0:
+            return f"养分不足：至少需要 {NUTRIENT_PER_POINT} 才够换 1 点（现有 {self._nutrient}）"
+        cost = gain * NUTRIENT_PER_POINT
+        if not self._use_ap():
+            return "行动点已用完（本周 3 点已花光），先结算再转化"
+        self._nutrient -= cost
+        self._points += gain
+        return f"转化 {cost} 养分 → {gain} 点属性点（待分配；转化后体内余 {self._nutrient} 养分）"
+
+    def check_level_up(self):
+        """三器官成长值全满 → 等级 +1 并清零；返回是否升级"""
+        need = self.level_need
+        if all(self._ogrowth[k] >= need for k in ORGANS):
+            self._level += 1
+            for k in ORGANS:
+                self._ogrowth[k] = 0
+            if self._level >= FRUIT_MIN_LEVEL:
+                ach_flower(self)      # 成就（V7.9）：只读记录，不改数值
+            return True
+        return False
+
+    def week_hazards(self):
+        """本周生效的环境危害：按品种自己的阈值判定，返回 [(名字, 各器官伤害表), ...]"""
+        tr, dm = TRIGGER[self._kind], ENV_DAMAGE[self._kind]
+        out = []
+        if self._water <= tr["缺水"]:
+            out.append(("缺水", dm["缺水"]))
+        if self._sugar <= tr["缺糖"]:
+            out.append(("缺糖", dm["缺糖"]))
+        if self.temp >= tr["高温"]:
+            out.append(("高温", dm["高温"]))
+        if self.temp <= tr["严寒"]:
+            out.append(("严寒", dm["严寒"]))
+        if self._ambient_sun <= tr["光弱"]:
+            out.append(("光弱", dm["光弱"]))
+        return out
+
+    def pick_weather(self, clock, base_temp):
+        """按 气候类型 + 季节 的权重抽本周天气；雪只在够冷时出现；可被事件锁定"""
+        if self._weather_lock:
+            return self._weather_lock
+        weights = {}
+        for w, base in WEATHER_BASE[self._climate].items():
+            if w == "雪" and base_temp > SNOW_MAX_TEMP:
+                continue
+            v = base + SEASON_WEATHER[clock.season][w]
+            if v > 0:
+                weights[w] = v
+        return random.choices(list(weights), weights=list(weights.values()))[0]
+
+    def seed_temp(self, clock):
+        """开局用：按当前季节 + 已定天气把温度落到目标值，不抽天气、不结算资源"""
+        base = CLIMATE_TEMP[self._climate] + SEASON_TEMP[clock.season]
+        self._temp = float(base + WEATHER_EFFECT[self._weather]["temp"]) + random.randint(-1, 1)
+        self._temp = clamp(self._temp, TEMP_MIN, TEMP_MAX)
+        self._temp_seeded = True
+
+    # ---------------- 随机事件 ----------------
+    def ev_get(self, key, default=0):
+        """读当前事件的「生效参数」；没有事件时给默认值
+
+        一律读 _ev_eff（_ev_start 建的 deepcopy）：反制只改副本，EVENTS 里的
+        定稿数值永不改动，读档也能从「已反制事件」把效果复原。
+        """
+        if not self._ev or self._ev_eff is None:
+            return default
+        return self._ev_eff.get(key, default)
+
+    def _ev_hidden(self):
+        """隐藏事件的解锁条件：只在本局判定，图鉴里只给谜面"""
+        if "月潮" not in self._ev_seen and self._curl_streak >= 3:
+            return "月潮"
+        if ("沉默的访客" not in self._ev_seen and self._fruit_count == 0
+                and self._sugar >= 80):
+            return "沉默的访客"
+        return None
+
+    def _ev_pick(self, clock, big):
+        """按气候权重抽一条事件；季节不符的直接不进池"""
+        names, ws = [], []
+        for name, ev in EVENTS.items():
+            if big and ev["tier"] != "big":
+                continue
+            if (not big) and ev["tier"] != "small":
+                continue
+            if ev.get("seasons") and clock.season not in ev["seasons"]:
+                continue
+            if name == "灾厄" and self._level < 5:       # 灾厄只在开花后出现
+                continue
+            if big:
+                w = EV_BIG_W.get(name, {}).get(self._climate, 0.0)
+            else:
+                w = ev["w"] * ev.get("cm", {}).get(self._climate, 1.0)
+            if w > 0:
+                if self._ev_mute.get(name, 0) > 0:   # 反制后 12 周内权重减半
+                    w *= DEW_SILENCE_W
+                names.append(name)
+                ws.append(w)
+        if not names:
+            return None
+        return random.choices(names, weights=ws)[0]
+
+    def _schedule_small(self, clock):
+        """小事件结束后立刻排定下一条：真空期 = 前兆 + 空窗"""
+        if self._sm_next is not None:
+            return
+        name = self._ev_hidden() or self._ev_pick(clock, False)
+        if not name:
+            return
+        pre = EVENTS[name].get("pre", 0)
+        gap = random.randint(max(pre, 1), max(pre, 1) + 3)
+        self._sm_next = {"名": name, "gap": gap}
+
+    def _ev_omen(self, name, stage, pre):
+        """前兆：三段递进，越接近生效越具体"""
+        lines = EV_OMEN.get(name, ["有点不对劲"])
+        idx = min(len(lines) - 1, int(stage / max(1, pre) * len(lines)))
+        return lines[idx]
+
+    def _ev_start(self, name, clock):
+        """事件生效：一次性收益/损失在这里落地"""
+        ev = EVENTS[name]
+        dur = random.randint(*ev["dur"])
+        self._ev = {"名": name, "剩": dur}
+        self._ev_eff = copy.deepcopy(ev)      # 反制只改副本，不动 EVENTS
+        self._countered = None
+        self._revealed = None
+        self._swap_event = None
+        self._ev_seen.add(name)
+        pool = EV_TXT.get(name, ["有点不对劲"])
+        hist = self._ev_txt_hist.setdefault(name, [])
+        cand = [t for t in pool if t not in hist] or pool   # 前三条用过的先不重复
+        self._ev_txt = random.choice(cand)
+        hist.append(self._ev_txt)
+        del hist[:-3]
+        self._ev_log.append(f"「{name}」{self._ev_txt}（预计 {dur} 周）")
+        if ev.get("sugar"):
+            self._sugar = clamp(self._sugar + ev["sugar"], 0, self.sugar_cap)
+        if ev.get("soil_w_once"):
+            self._soil_water = clamp(self._soil_water + ev["soil_w_once"], 0, 100)
+        if ev.get("soil_n_once"):
+            self._soil_nutrient = clamp(self._soil_nutrient + ev["soil_n_once"], 0, 100)
+        if ev.get("gift_fruit"):
+            q = random.choices(["普通", "优良", "极品"], weights=[60, 30, 10])[0]
+            self._fruit_log[q] += 1
+            self._fruit_dex[self._kind][q] += 1
+            self._fruit_count += 1
+            save_fruit_dex(self._fruit_dex, self._fruit_dex_done)
+            self._ev_log.append(f"叶下多了一颗「{q}」果实，已记入图鉴")
+        # 预判结算：类别猜对才给露气；无论对错，预判都在事件落地这一刻清掉
+        if self._pred and self._pred_target == name and DEW_CLASS.get(name) == self._pred:
+            self._add_dew(DEW_PREDICT_BIG if ev["tier"] == "big" else DEW_PREDICT_SMALL)
+            self._ev_log.append(f"预判命中：{name}属{self._pred}")
+        self._pred = None
+        self._pred_target = None
+        # 预防到位：事件落地当周三器官都还硬实（≥75），额外 +1
+        if min(self._health.values()) >= DEW_SOAK_HEALTH:
+            self._add_dew(DEW_SOAK_REWARD)
+
+    # ---- 露气：预判 / 反制 / 领取 / 换糖 / 透支 ----
+    def _add_dew(self, amount):
+        """加露气：先还债（欠 1 点则本次收入先填债），再受上限约束"""
+        if self._dew_debt > 0:
+            pay = min(amount, self._dew_debt)
+            self._dew_debt -= pay
+            amount -= pay
+        self._dew = min(DEW_CAP, self._dew + amount)
+        return amount
+
+    def _dew_weak(self):
+        """透支后的效率惩罚：4 周内光合与吸水 −33%"""
+        return 1.0 - DEW_DEBT_WEAKEN if self._debt_weeks > 0 else 1.0
+
+    def _apply_counter_eff(self, name):
+        """把反制效果写进 _ev_eff：counter_event 与读档共用，两处必须同源"""
+        eff = self._ev_eff
+        if eff is None:
+            return
+        if eff.get("health"):
+            eff["health"] = {k: (v[0] * DEW_COUNTER_DMG_MULT, v[1])
+                             for k, v in eff["health"].items()}
+        eff.pop("wet_double", None)
+        for k, v in DEW_COUNTER_FIX.get(name, {}).items():
+            eff[k] = v
+
+    def predict_class(self, cls):
+        """前兆期提交预判；每事件一次，提交后不可改"""
+        if self._pred is not None:          # 已有未结算的预判，拒绝重复提交
+            return False
+        for slot in (self._sm_next, self._bg_next):
+            if slot and slot["gap"] > 0:
+                pre = EVENTS[slot["名"]].get("pre", 0)
+                if pre and slot["gap"] <= pre:
+                    self._pred, self._pred_target = cls, slot["名"]
+                    return True
+        return False
+
+    def counter_event(self):
+        """反制：事件期内按下，一次付费覆盖剩余全程"""
+        if not self._ev or self._countered == self._ev["名"]:
+            return False
+        if self._ev_eff is None:            # 极端坏档防御：没有副本就当无可反制
+            return False
+        name = self._ev["名"]
+        tier = EVENTS[name]["tier"]
+        price = DEW_COUNTER_BIG if tier == "big" else DEW_COUNTER_SMALL.get(name, 2)
+        if self._dew < price:
+            return False
+        self._dew -= price
+        self._countered = name
+        self._apply_counter_eff(name)
+        self._ev_mute[name] = DEW_SILENCE_WEEKS
+        return True
+
+    def counter_price(self):
+        """当前事件的反制价；没有事件返回 0"""
+        if not self._ev:
+            return 0
+        name = self._ev["名"]
+        tier = EVENTS[name]["tier"]
+        return DEW_COUNTER_BIG if tier == "big" else DEW_COUNTER_SMALL.get(name, 2)
+
+    def reveal_gain(self):
+        """领取正面事件的全额增益"""
+        if not self._ev or self._revealed == self._ev["名"]:
+            return False
+        name = self._ev["名"]
+        if name not in DEW_REVEAL_ONCE or self._dew < DEW_REVEAL_COST:
+            return False
+        self._dew -= DEW_REVEAL_COST
+        self._revealed = name
+        k, qty = DEW_REVEAL_ONCE[name]
+        if k == "sugar":
+            self._sugar = min(self.sugar_cap, self._sugar + qty)
+        elif k == "water":
+            self._water = min(self.water_cap, self._water + qty)
+        elif k == "soil_n":
+            self._soil_nutrient = min(100, self._soil_nutrient + qty)
+        else:
+            self._water = min(self.water_cap, self._water + qty)
+            self._soil_nutrient = min(100, self._soil_nutrient + qty)
+        return True
+
+    def swap_dew_sugar(self):
+        """凝露成糖：2 露气 → 6 糖（每事件一次、每局 3 次）"""
+        if not self._ev or self._swap_event == self._ev["名"]:
+            return False
+        if self._swaps >= DEW_SWAP_PER_RUN or self._dew < DEW_SWAP_COST:
+            return False
+        self._dew -= DEW_SWAP_COST
+        self._sugar = min(self.sugar_cap, self._sugar + DEW_SWAP_GAIN)
+        self._swaps += 1
+        self._swap_event = self._ev["名"]
+        return True
+
+    def can_overdraw(self):
+        """透支可用性：大事件、露气不够 4、没有旧债、且植株已告急（有器官 <70）"""
+        if not self._ev or EVENTS[self._ev["名"]]["tier"] != "big":
+            return False
+        if self._dew >= DEW_COUNTER_BIG or self._dew_debt > 0:
+            return False
+        return min(self._health.values()) < 70
+
+    def overdraw(self):
+        if not self.can_overdraw():
+            return False
+        # 露气可以是 3.5（预判小事件 +0.5 的常态），裸加会顶到 4.5；必须夹上限
+        self._dew = min(DEW_CAP, self._dew + DEW_OVERDRAW_MAX)
+        self._dew_debt = DEW_OVERDRAW_MAX
+        self._debt_weeks = DEW_DEBT_WEAKEN_WEEKS
+        return True
+
+    def _ev_week(self, clock):
+        """每周事件状态机：收尾 → 排程 → 前兆 → 生效"""
+        self._ev_log = []
+        # 0) 每周开头递减：静默剩余周与透支削弱剩余周
+        for k in list(self._ev_mute):
+            self._ev_mute[k] -= 1
+            if self._ev_mute[k] <= 0:
+                del self._ev_mute[k]
+        if self._debt_weeks > 0:
+            self._debt_weeks -= 1
+        # 1) 生效中的事件倒计时
+        if self._ev:
+            self._ev["剩"] -= 1
+            if self._ev["剩"] <= 0:
+                name = self._ev["名"]
+                self._ev_log.append(f"「{name}」过去了")
+                self._ev = None
+                self._ev_txt = ""
+                self._ev_eff = None
+                self._countered = None
+                self._revealed = None
+                self._swap_event = None
+                if name == "复苏":
+                    self._revive_need = False
+                    self._bg_cd = random.randint(EV_BIG_LO, EV_BIG_HI)
+                elif name == "灾厄":
+                    self._revive_need = True          # 灾厄之后必出复苏
+                    self._bg_next = {"名": "复苏", "gap": 2}   # 顶掉排队中的其他大事件，隔一周再来
+                elif EVENTS[name]["tier"] == "big":
+                    self._bg_cd = random.randint(EV_BIG_LO, EV_BIG_HI)
+                if not self._revive_need:
+                    self._schedule_small(clock)
+        # 1.5) 开局 / 空窗：没有任何待发事件时立刻排定下一条小事件
+        if (self._ev is None and self._sm_next is None
+                and clock.week > EV_GUARD and not self._revive_need):
+            self._schedule_small(clock)
+        # 2) 大事件冷却与掷骰
+        if self._bg_cd > 0:
+            self._bg_cd -= 1
+        elif (self._bg_next is None and clock.week > EV_GUARD
+              and not self._revive_need
+              and random.random() < EV_BIG_ROLL[self._climate]):
+            name = self._ev_pick(clock, True)
+            if name:
+                self._bg_next = {"名": name, "gap": EVENTS[name].get("pre", 0)}
+        # 3) 灾厄之后必出复苏
+        if self._revive_need and self._bg_next is None:
+            self._bg_next = {"名": "复苏", "gap": 1}
+        # 4) 推进两个待生效槽（前兆只落在真空期末尾）
+        for slot in ("_sm_next", "_bg_next"):
+            d = getattr(self, slot)
+            if not d:
+                continue
+            name = d["名"]
+            pre = EVENTS[name].get("pre", 0)
+            if pre and 0 < d["gap"] <= pre:
+                stage = pre - d["gap"]
+                self._ev_log.append("前兆：" + self._ev_omen(name, stage, pre))
+            d["gap"] -= 1
+            if d["gap"] <= 0 and self._ev is None:
+                setattr(self, slot, None)
+                self._ev_start(name, clock)
+
+    def event_line(self):
+        """给界面/终端用的一行事件播报（只给模糊线索，不给数值）"""
+        if self._ev:
+            return f"异常：{self._ev_txt}"
+        for d in (self._bg_next, self._sm_next):
+            if d and d["gap"] > 0:
+                pre = EVENTS[d["名"]].get("pre", 0)
+                if pre and d["gap"] <= pre:
+                    return "前兆：" + self._ev_omen(d["名"], pre - d["gap"], pre)
+        return ""
+
+    def tick(self, clock):
+        # 0) 事件状态机：本周要生效/要收尾的事件先算出来，后面对环境与器官全部生效
+        self._ev_week(clock)
+        self._week = clock.week      # 成就（V7.9）：记下当前周数，供首次达成周数使用
+        # 1) 先算“不掺天气”的基准温度：地域气候 + 季节
+        base_temp = CLIMATE_TEMP[self._climate] + SEASON_TEMP[clock.season]
+        # 2) 抽本周天气
+        self._weather = self.pick_weather(clock, base_temp)
+        # 3) 温度 = 向「基准 + 天气修正」的目标温度回归；事件可锁死（锁住则当周直接采用）
+        nominal_temp = base_temp + WEATHER_EFFECT[self._weather]["temp"] + self.ev_get("temp")
+        if self._temp_lock is not None:
+            self._temp = float(self._temp_lock)         # 事件锁：不回归，直接把温度按到事件值
+            self._temp_seeded = True
+        elif not self._temp_seeded:
+            self._temp = float(nominal_temp) + random.randint(-1, 1)   # 首周直接落地
+            self._temp_seeded = True
+        else:
+            self._temp += (nominal_temp - self._temp) * TEMP_REGEN + random.randint(-1, 1)
+        self._temp = clamp(self._temp, TEMP_MIN, TEMP_MAX)
+        # 4) 光能：季节日照 + 天气修正，仍向目标值回归
+        sun_target = BASE_SUN[clock.season] + WEATHER_EFFECT[self._weather]["sun"] + self.ev_get("light")
+        self._ambient_sun = clamp(self._ambient_sun + (sun_target - self._ambient_sun) * SUN_REGEN + random.randint(-2, 2))
+        # 挂果期推进（B3）：判定与记录整体前移到失水/呼吸/伤害之前，
+        # 取到的糖、水、叶健康就是玩家本周开始面板上看到的数值
+        if not self.is_dead:
+            self._tick_fruit(clock)
+        # 自愈门槛看「上周界面上的水与糖」：扣失水、耗糖之前先拍快照，
+        # 这样玩家在周初就能预判本周结算会不会回血，不用自己算失水与呼吸
+        self._heal_water_ref = round(self._water)
+        self._heal_sugar_ref = round(self._sugar)
+        # 失水 = 基础 × 光照强度 × 温度系数（越热蒸发越快，越冷越省）
+        temp_factor = clamp(1 + (self._temp - TEMP_TRANS_BASE) / TEMP_TRANS_SPAN, 0.6, 1.6)
+        drain = round(random.randint(*WATER_DRAIN) * self.sun_eff / SUN_WATER_REF * temp_factor * self.ev_get("drain", 1.0))
+        self._water = clamp(self._water - drain, 0, self.water_cap)   # 上限取茎容量，不能沿用 clamp 默认的 100
+        # 呼吸消耗糖类：温度每高 10℃ 翻倍，糖库越大耗得越多
+        resp = round((RESP_BASE + self._sugar * RESP_STOCK) * 2 ** ((self._temp - 20) / RESP_Q10))
+        self._sugar = max(0, self._sugar - resp)
+        # 土壤按“环境平衡值”回归：抽再多也会慢慢补回来，不会永久枯竭
+        soil_target = SOIL_WATER_BASE + WEATHER_EFFECT[self._weather]["soil"]   # 晴天蒸发、雨天补水
+        ev_lock = self.ev_get("soil_lock", None)
+        if ev_lock is not None:                                  # 洪涝灌满 / 干旱抽干
+            soil_target = ev_lock
+        self._soil_water = clamp(self._soil_water + (soil_target - self._soil_water) * SOIL_REGEN
+                                 + self.ev_get("soil_w"))
+        self._soil_nutrient = clamp(self._soil_nutrient + (SOIL_NUTRIENT_BASE - self._soil_nutrient) * SOIL_REGEN
+                                    + self.ev_get("soil_n"))
+        # 事件带来的每周资源进出：补水、耗糖
+        self._water = clamp(self._water + self.ev_get("water"), 0, self.water_cap)
+        self._sugar = max(0, self._sugar + self.ev_get("sugar_w"))
+        # 点数不再自动产生：由玩家用「6 转化养分」把体内养分换成属性点
+        self._absorbed = 0
+        # 晒伤：连续扣（光超过 45 后每 1 点扣 BURN_RATE×耐晒系数），不足 1 点的零头累积到下周
+        burn = max(0.0, (self.sun_eff - SUN_HOT) * BURN_RATE * SUN_TOLERANCE[self._kind]) + self._burn_carry
+        whole = int(burn)
+        self._burn_carry = burn - whole
+        if whole:
+            self._health["叶"] = clamp(self._health["叶"] - whole)
+        self._burn_last = float(whole)      # 记下上周被晒掉的叶健康 → 压本周光合
+        # 环境伤害：本周就作用在器官上；每个品种有自己的触发阈值与伤害表（见 TRIGGER / ENV_DAMAGE）
+        # 承伤缩放：伤害表 × (2.5 − 适配度)，钳制在 0.8~2.2。适配度是「这株植物在这个地域受不受得住」，
+        # 不只是成长快慢——低适配度挨冻挨晒都更狠，高适配度则轻一些
+        hazard_scale = clamp(HAZARD_SCALE_BASE - self._fit, HAZARD_SCALE_MIN, HAZARD_SCALE_MAX)
+        self._hazards = [name for name, _ in self.week_hazards()]
+        for name, table in self.week_hazards():
+            total = sum(table.values())
+            ratio = 1.0
+            if name == "高温" and self._shield > 0 and total > 0:   # 蒸腾护盾只抵高温
+                covered = min(self._shield, total)
+                self._shield -= covered
+                ratio = (total - covered) / total
+            factor = 1.0
+            if name == "严寒":          # 极寒加重：低于 -10℃ ×1.5，低于 -20℃ ×2（细胞结冰）
+                factor = 2.0 if self.temp < -20 else (1.5 if self.temp < -10 else 1.0)
+            for organ, base in table.items():
+                if base:
+                    # 健康值是小数存储：伤害不再逐项取整，避免小数修正被 round 吞掉
+                    self._health[organ] = clamp(
+                        self._health[organ] - base * ratio * factor * hazard_scale)
+        # 事件造成的器官伤害：按品种抗性乘权（卷叶可减半、体内水高会让菌斑加倍）
+        if self._ev:
+            ev = self._ev_eff or {}
+            # 储备折减：本周体内水、糖都够，说明养护到位，扛得住这一下
+            soak = EV_SOAK_K if (self._water >= EV_SOAK_W and self._sugar >= EV_SOAK_S) else 1.0
+            # 器官虚弱放大：最残的那个器官拖累整体，伤害按缺口放大
+            weakest = min(self._health.values())
+            weak = 1.0 + EV_WEAK_A * max(0.0, (EV_WEAK_REF - weakest) / 100.0)
+            for organ, (amount, tol_key) in ev.get("health", {}).items():
+                tol = TOL_TABLE[tol_key][self._kind] if tol_key else 1.0
+                dmg = amount * tol * soak * weak
+                if ev.get("curl_half") and self._curled:
+                    dmg *= 0.5
+                if ev.get("wet_double") and self._water >= ev["wet_double"]:
+                    dmg *= 2
+                self._health[organ] = clamp(self._health[organ] - dmg)
+            # 事件的每周回复（月潮/复苏）
+            abs_heal = ev.get("heal_abs", 0)
+            if abs_heal:
+                organs = [ev["heal_organ"]] if ev.get("heal_organ") else list(self._health)
+                for k in organs:
+                    self._health[k] = clamp(self._health[k] + abs_heal)
+        # 被动恢复：放在伤害之后（规则文档「第七步 自愈」）。门槛用周初快照（上周界面的水与糖），
+        # 所以本周被失水/呼吸扣到门槛以下也照样回血
+        # 已经归零的器官不能被回血救回来：本周扣到 0 就是当周枯死，跳过自愈
+        if (not self.is_dead
+                and self._heal_water_ref >= HEAL_WATER_REQ
+                and self._heal_sugar_ref >= HEAL_SUGAR_REQ):
+            for k in self._health:
+                self._health[k] = clamp(self._health[k] + HEAL_PASSIVE)
+        # 本周已枯死就不再做升级判定（挂果推进已在第三步光能生成之后执行）
+        if not self.is_dead:
+            # 成长值不再自动获得：只能通过「8 分配糖类」把光合产物运给器官
+            self.check_level_up()  # 升级判定抽成方法，转化成长值后也能立即升级
+        self._curl_streak = self._curl_streak + 1 if self._curled else 0   # 月潮的解锁条件
+        self._curled = False          # 卷叶只作用于本周
+        self._shield = 0              # 护盾不结转
+        self._healed.clear()          # 修护记录只算本周
+        self._heal_cmd_used = 0       # 修护次数每周重新计数
+        self._ap = AP_PER_WEEK        # 新的一周，行动点重置
+        self._alloc_used = 0          # 新的一周，分配额度重置
+        if self.is_dead:
+            gone = [k for k, v in self._health.items() if v <= 0]
+            self._death_cause = (gone, "、".join(self._hazards) if self._hazards else "长期透支")
+            # D3：植株枯死，挂果中的果实一并作废——不留幽灵果、不进存档、不记图鉴
+            had_fruit = self._fruit is not None
+            self._fruit = None
+            self._fruit_left = 0
+            self._fruit_light = []
+            self._fruit_health = []
+            self._fruit_bad = 0
+            self._fruit_low = 0
+            return "💀 植物死亡（挂果中的果实随植株作废）" if had_fruit else "💀 植物死亡"
+        ach_week(self, clock)        # 成就（V7.9）：存活到第 240 周的困难/极限格 → 绝境求生
+        return ""
+
+    def snapshot(self, clock):
+        """把当前状态打包成字典：这份数据代表「本周开始前」的状态"""
+        return {
+            "存档版本": SAVE_SCHEMA,
+            "品种": self._kind, "地域": self._region, "周数": clock.week,
+            "等级": self._level, "成长值": dict(self._ogrowth),
+            "健康": dict(self._health), "投入": dict(self._invest),
+            "待分配点数": self._points, "体内水分": self._water, "体内养分": self._nutrient,
+            "土壤含水量": self._soil_water, "土壤养分": self._soil_nutrient,
+            "环境光": self._ambient_sun, "温度": self._temp,
+            "温度锁": self._temp_lock, "温度已初始化": self._temp_seeded,
+            "本周天气": self._weather, "本周危害": list(self._hazards),
+            "卷叶": self._curled, "护盾": self._shield, "本周汲养": self._absorbed,
+            "本周修护次数": self._heal_cmd_used,
+            "晒伤零头": self._burn_carry, "上周晒伤": self._burn_last,
+            "糖类": self._sugar,
+            "挂果": dict(self._fruit) if self._fruit else None, "挂果剩周": self._fruit_left,
+            "挂果光": list(self._fruit_light), "挂果健康": list(self._fruit_health),
+            "挂果违约": self._fruit_bad, "挂果低健康": self._fruit_low,
+            "挂果放弃周": self._fruit_abort_week,
+            "果实总数": self._fruit_count, "果实图鉴": dict(self._fruit_log),
+            "果实上限加成": self._fruit_cap_bonus, "果实效率加成": self._fruit_eff_bonus,
+            "果实图鉴表": {k: dict(v) for k, v in self._fruit_dex.items()},
+            "图鉴集齐": self._fruit_dex_done,
+            "本周事件": dict(self._ev) if self._ev else None, "事件文案": self._ev_txt,
+            "小事件待发": dict(self._sm_next) if self._sm_next else None,
+            "大事件待发": dict(self._bg_next) if self._bg_next else None,
+            "大事件冷却": self._bg_cd,
+            "已见事件": sorted(self._ev_seen), "连续卷叶": self._curl_streak,
+            "待复苏": self._revive_need,
+            "露气": self._dew, "预判": self._pred, "预判目标": self._pred_target,
+            "事件静默": dict(self._ev_mute), "换糖次数": self._swaps,
+            "露气欠债": self._dew_debt, "削弱剩余周": self._debt_weeks,
+            "已反制事件": self._countered,
+        }
+
+    @classmethod
+    def from_snapshot(cls, d):
+        """从存档字典还原一株植物
+
+        兜底已上移到 load_game / save_slots.migrate：到这里字典必须是
+        「当前版本且字段齐全」的，缺字段就是 bug 或坏档，直接 KeyError
+        让上层捕获，不再静默补默认值。
+        """
+        p = cls(d["品种"], d["地域"])
+        p._level = d["等级"]
+        p._week = int(d["周数"])          # 成就（V7.9）：加载期周数，不进存档
+        p._ogrowth = {k: float(v) for k, v in d["成长值"].items()}
+        p._health = {k: float(v) for k, v in d["健康"].items()}
+        p._invest = {k: int(v) for k, v in d["投入"].items()}
+        p._points = d["待分配点数"]
+        p._water = d["体内水分"]
+        p._nutrient = d["体内养分"]
+        p._soil_water = d["土壤含水量"]
+        p._soil_nutrient = d["土壤养分"]
+        p._ambient_sun = d["环境光"]
+        p._temp = float(d["温度"])
+        p._temp_lock = d["温度锁"]              # 旧档没有这一项，表里兜成 None
+        p._temp_seeded = d["温度已初始化"]       # 旧档温度本身已是真实值，视作已初始化
+        p._weather = d["本周天气"]
+        p._hazards = list(d["本周危害"])
+        p._curled = d["卷叶"]
+        p._shield = d["护盾"]
+        p._absorbed = d["本周汲养"]
+        p._sugar = d["糖类"]
+        p._burn_carry = d["晒伤零头"]
+        p._burn_last = d["上周晒伤"]
+        p._fruit = d["挂果"]
+        p._fruit_left = d["挂果剩周"]
+        p._fruit_light = list(d["挂果光"])
+        p._fruit_health = list(d["挂果健康"])
+        p._fruit_bad = d["挂果违约"]
+        p._fruit_low = d["挂果低健康"]
+        p._fruit_abort_week = d["挂果放弃周"]
+        p._fruit_count = d["果实总数"]
+        p._fruit_log = {q: int(d["果实图鉴"].get(q, 0)) for q in FRUIT_QUALITIES}
+        p._fruit_cap_bonus = d["果实上限加成"]
+        p._fruit_eff_bonus = d["果实效率加成"]
+        p._fruit_dex, p._fruit_dex_done = load_fruit_dex()   # 图鉴是跨存档的，以文件为准
+        p._healed = set()
+        p._heal_cmd_used = d["本周修护次数"]
+        p._ev = d["本周事件"]
+        p._ev_txt = d["事件文案"]
+        p._sm_next = d["小事件待发"]
+        p._bg_next = d["大事件待发"]
+        p._bg_cd = d["大事件冷却"]
+        p._ev_seen = set(d["已见事件"])
+        p._curl_streak = d["连续卷叶"]
+        p._revive_need = d["待复苏"]
+        p._dew = d["露气"]
+        p._pred = d["预判"]
+        p._pred_target = d["预判目标"]
+        p._ev_mute = dict(d["事件静默"])
+        p._swaps = d["换糖次数"]
+        p._dew_debt = d["露气欠债"]
+        p._debt_weeks = d["削弱剩余周"]
+        p._countered = d["已反制事件"]
+        p._ev_eff = copy.deepcopy(EVENTS[p._ev["名"]]) if p._ev else None
+        p._revealed = None
+        p._swap_event = None
+        if p._ev_eff and p._countered == p._ev["名"]:
+            p._apply_counter_eff(p._countered)   # 反制效果随档恢复，否则读档当周又吃满伤
+        p._ap = AP_PER_WEEK
+        p._alloc_used = 0
+        if p.is_dead:                    # 旧档兼容：枯死株不再保留幽灵挂果
+            p._fruit = None
+            p._fruit_left = 0
+            p._fruit_light = []
+            p._fruit_health = []
+            p._fruit_bad = 0
+            p._fruit_low = 0
+        return p
+
+    def show(self, clock):
+        print("=" * 62)
+        print(f"{clock}   |   {self.kind}（{self.region} · {self.climate}）   成长 {self.fit:.1f} · {difficulty(self.kind, self.region)}")
+        print(f"成长等级：Lv{self.level}（{self.stage}）   升级需要：{self.level_need}")
+        print(f"本周行动   {self._ap}/{AP_PER_WEEK} 点   本周已分配糖 {self._alloc_used}/{ALLOC_WEEK_TOTAL}")
+        og = "  ".join(f"{k} {v:.1f}" for k, v in self.ogrowth.items())
+        print(f"器官成长值  {og}")
+        pct = lambda v, cap: round(v / cap * 100) if cap else 0
+        print(f"体内水分  [{bar(pct(self.water, self.water_cap))}] {self.water} / {self.water_cap}")
+        print(f"体内养分  [{bar(pct(self.nutrient, self.nutrient_cap))}] {round(self.nutrient)} / {self.nutrient_cap}")
+        print(f"糖类      [{bar(pct(self.sugar, self.sugar_cap))}] {self.sugar} / {self.sugar_cap}")
+        print(f"土壤含水量[{bar(self.soil_water)}] {self.soil_water}")
+        print(f"土壤养分  [{bar(self.soil_nutrient)}] {self.soil_nutrient}")
+        print(f"天气  {self.weather}      环境光  [{bar(self.sun)}] {self.sun}   有效光  {self.sun_eff}")
+        print(f"温度  {self.temp}℃   护盾 {self._shield}（只抵高温）   "
+              f"上周晒伤 {int(self._burn_last)}（光合 -{self.burn_penalty * 100:.0f}%）")
+        line = self.event_line()
+        if line:
+            print(f"环境异常  {line}（具体强度不预告）")
+        organs = "  ".join(f"{k}:{round(v)}" for k, v in self.health.items())
+        print(f"器官  {organs}")
+        pts = "  ".join(f"{k}+{v}" for k, v in self.invest.items())
+        print(f"已投入  {pts}   待分配点数：{self.points}")
+        effs = "  ".join(f"{k} {self.eff(k):.2f}" for k in ORGANS)
+        print(f"当前效率  {effs}   （等级加成 +{self.level_rate():.2f}）")
+        limit = self.synergize_limit()
+        resp_next = self.next_resp()
+        print(f"本次光合上限 {limit:.1f} 糖 ｜ 下周呼吸约 {resp_next} 糖 ｜ 净 {limit - resp_next:+.1f}   可运出 {self.movable_sugar()} 糖")
+        if self._healed:
+            print(f"本周已修护  {'、'.join(sorted(self._healed))}"
+                  f"（同器官一周只能修一次；本周共限 {HEAL_CMD_LIMIT} 次，"
+                  f"已用 {self._heal_cmd_used} 次）")
+        if self._fruit:
+            print(f"挂果中  第 {self.fruit_week_index()}/{FRUIT_WEEKS} 周   还剩 {self._fruit_left} 周   "
+                  f"违约 {self._fruit_bad} 周（本周需 叶≥{self.fruit_health_need()}、"
+                  f"糖≥{self.fruit_sugar_need()}、水≥{self.fruit_water_need()}）")
+        elif self._level >= FRUIT_MIN_LEVEL and self.fruit_season_blocked(clock):
+            print(f"挂果  冬季（12~2 月）除雪松外不可结果，现在是 {clock.month} 月")
+        log = self.fruit_log
+        print("果实  " + " ／ ".join(f"{q} {log[q]}" for q in FRUIT_QUALITIES)
+              + f"   加成：上限 +{self._fruit_cap_bonus}、效率 +{round(self._fruit_eff_bonus, 2)}")
+        dex = "  ".join(f"{k} {sum(1 for n in self._fruit_dex[k].values() if n)}/{len(FRUIT_QUALITIES)}" for k in KINDS)
+        print(f"图鉴  {self.fruit_dex_count()}/{DEX_TOTAL}   {dex}"
+              + ("   🏅 园艺家" if self._fruit_dex_done else ""))
+        print(f"本周危害  {'、'.join(self.hazards) if self.hazards else '无'}")
+        print(f"受伤  {self.injured if self.injured else '无'}")
+        print("=" * 62)
+
+def save_game(snap, path=None):
+    """落盘存档；snap 必须是「本周开始前」的快照
+
+    原子写：先把完整内容写进同目录的临时文件，fsync 确认真正落盘，
+    再用 os.replace 一次替换正式存档。任何时刻中断，正式存档要么是
+    旧的完整版、要么是新的完整版，不会留下写到一半的坏档。
+
+    path 显式指定目标文件；不传则用模块级 SAVE_PATH（命令行版走这条）。
+    显式传参取代了 save_slots 过去「临时改写 SAVE_PATH」的写法，
+    避免异常路径把别的槽写脏。
+    """
+    target = path or SAVE_PATH
+    tmp = target + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(snap, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, target)     # 同一目录内替换，Windows 上是原子操作
+    return f"已保存：回到第 {snap['周数']} 周开始前的状态（本周操作不保留）"
+
+def load_game():
+    """读档并完成版本迁移。迁移只在这里发生一次，
+    from_snapshot 之后不再兜底任何字段。"""
+    with open(SAVE_PATH, encoding="utf-8") as f:
+        snap = json.load(f)
+    if not isinstance(snap, dict):
+        raise ValueError("内容不是存档对象")
+    ver = int(snap.get("存档版本", 0) or 0)
+    if ver > SAVE_SCHEMA:
+        raise ValueError("版本过新（存档版本 %d 高于本程序支持的 %d）"
+                         % (ver, SAVE_SCHEMA))
+    if ver < SAVE_SCHEMA:
+        snap = _fill_defaults(snap)
+        snap["存档版本"] = SAVE_SCHEMA
+    # 当前版本必须字段齐全：_validate 只查 7 个核心键，这里补到全量，
+    # 否则缺字段会一路走到 from_snapshot 的 d["键"] 才炸，报错点太远。
+    need = list(SNAP_DEFAULTS) + ["品种", "地域", "周数", "等级", "健康", "成长值", "投入"]
+    missing = [k for k in need if k not in snap]
+    if missing:
+        raise ValueError("缺少字段：" + "、".join(missing))
+    return snap
+
+def choose_kind():
+    """选品种：列出名字和一句性格，返回品种名"""
+    keys = list(KINDS)
+    print("先选品种——你是什么植物：")
+    for i, k in enumerate(keys, 1):
+        print(f"  {i}. {k} —— {KINDS[k]['desc']}")
+    while True:
+        raw = ask("品种编号 > ").strip()
+        if raw.isdigit() and 1 <= int(raw) <= len(keys):
+            return keys[int(raw) - 1]
+        print(f"请输入 1~{len(keys)} 的数字")
+
+def choose_region(kind):
+    """选地域：每个地域都标出该品种在它这儿的适配度，返回地域名"""
+    keys = list(REGIONS)
+    print(f"\n{kind} 适合长在哪儿？（前面的成长越大长得越快；后面的难度是这格实际能不能打通）")
+    for i, k in enumerate(keys, 1):
+        fit = KINDS[kind]["fit"][REGIONS[k]]
+        print(f"  {i}. {k} —— {REGION_DESC[k]}   成长 {fit:.1f} · {difficulty(kind, k)}")
+    while True:
+        raw = ask("地域编号 > ").strip()
+        if raw.isdigit() and 1 <= int(raw) <= len(keys):
+            return keys[int(raw) - 1]
+        print(f"请输入 1~{len(keys)} 的数字")
+
+def print_rules():
+    """开局精简规则：目标 + 一周流程 + 命令表"""
+    print("""
+=== 植物养成 ===
+终极目标：开花（Lv5）→ 结果（10 结果）。果实分普通/优良/极品，
+         极品由 5~6 分抽签（12% / 25%），长期攒极品才是通关后的目标。
+任一器官健康归零就枯死；活着越久越好。
+
+每周 3 点行动力：一周里可以连着做几件事（吸水、光合、分糖都行），
+用完或按 n 才结算。你输入的命令当场生效；结算时才依次发生这些事：
+  天气、温度、光能 重新生成 → 体内水分自然流失、糖类被呼吸吃掉 → 土壤自己回补
+  → 光照过强晒伤叶片（伤得重会拖累下周光合）、资源归零则触发危害
+  → 还有余粮才被动回血（水≥50 且糖≥5）
+
+命令：1 吸水  2 汲取养分  3 卷叶自保  4 蒸腾护盾  5 分配点数  6 转化养分
+      7 光合作用  8 分配糖类  9 修护  10 结果   n 结束本周   s 状态   h 机制目录
+（1、2、4、5、6、7、8、9、10 各花 1 点；3 卷叶是本周状态，不花点）
+      e 结束并保存   q 不保存退出
+（h 可查看机制目录，完整说明在同目录的「游戏说明_规则与机制.txt」；
+  e 会把进度存到同目录的「存档.json」，下次启动可继续）
+""")
+
+def print_manual():
+    """h：只给模块目录，正文交给外部文本文件"""
+    print("""
+=== 详细机制目录 ===
+ 一、游戏目标        —— 单局目标、长期目标、失败条件、时间限制
+ 二、系统运行规则    —— 一周内系统按九个步骤依次执行的内容
+ 三、玩家命令规则    —— 14 条命令（3.1 ~ 3.14）的条件、效果、档位、代价与作用域
+ 四、植物元素介绍    —— 体内水分 / 养分 / 糖类、土壤、光、温度、器官健康、等级、效率
+ 五、环境危害与死亡  —— 缺水、缺糖、高温、严寒、光弱的判定与伤害，以及枯死结算
+ 六、品种与地域适配度—— 4 品种 × 6 地域的适配度总表
+ 七、随机事件机制    —— 小事件 8 条、大事件 6 条、前兆、品种抗性、隐藏事件与伤害修正
+ 八、参数一览        —— 全部常量的当前取值与含义
+ 九、图形界面版（V6）—— 键位、存档位置、图鉴、打包与交付说明
+ 十、成就机制        —— 地域征服 24 格、7 个称号、星数、记录与旧档补记
+
+完整正文见同目录文本文件：游戏说明_规则与机制.txt
+====================
+""")
+
+
+def main():
+    print_rules()
+    ach_bootstrap()                # 成就（V7.9）：旧档补记一次（无变化不建文件）
+    p, c, snap = None, None, None
+    if os.path.exists(SAVE_PATH):
+        while p is None:
+            ans = ask(f"发现存档（{SAVE_PATH}）　1 继续上次　2 全新开局 > ").strip()
+            if ans == "1":
+                try:
+                    data = load_game()
+                    p = Plant.from_snapshot(data)
+                except (OSError, ValueError, KeyError) as e:
+                    print(f"存档损坏或格式不符（{e}），已忽略，请重新开局")
+                    break
+                c = Clock(); c._week = data["周数"]
+                snap = data
+                print(f"已读档：第 {c.week} 周开始前的状态（上次退出时的操作不保留）")
+            elif ans == "2":
+                break
+            else:
+                print("请输入 1 或 2")
+    if p is None:
+        kind = choose_kind()
+        region = choose_region(kind)
+        p = Plant(kind, region)
+        c = Clock()
+        p.seed_temp(c)      # 开局温度按当季落地，不显示构造初值
+        snap = p.snapshot(c)
+        print(f"你是【{kind}】，生长在【{region}】（{p.climate}），成长 {p.fit:.1f} · 难度 {difficulty(kind, region)}")
+    print("每周 3 点行动力：1 吸水 / 2 汲取养分 / 3 卷叶自保(不花点) / 4 蒸腾 / 5 分配点数 / 6 转化养分 / 7 光合作用 / 8 分配糖类 / 9 修护 / 10 结果(需Lv5) / x 放弃挂果 / n 结束本周 / s 状态 / h 机制目录 / e 保存退出 / q 不保存退出")
+    p.show(c)
+    while not p.is_dead:
+        cmd = ask(f"[第{c.week}周 · 行动 {p.ap}/{AP_PER_WEEK}] > ").strip().lower()
+        if cmd == "q":
+            print("退出（本次进度未保存）"); break
+        if cmd == "e":
+            print(save_game(snap))
+            print("游戏结束"); break
+        if cmd == "s":
+            p.show(c); continue
+        if cmd == "h":
+            print_manual(); continue
+        msg = ""                       # 行动点已改由引擎统一扣，这里不再记 cost
+        if cmd == "1":
+            msg = p.absorb_water()
+        elif cmd == "2":
+            msg = p.absorb_nutrient()
+        elif cmd == "3":
+            msg = p.curl_leaf()        # 卷叶是状态声明，不花行动点（引擎内部不扣）
+        elif cmd == "4":
+            x = ask("  蒸腾多少水分？> ").strip() or "0"
+            if not x.isdigit():
+                print("请输入整数"); continue
+            msg = p.transpire(int(x))
+        elif cmd == "5":
+            o = ask("  投给哪个器官？（根/茎/叶）> ").strip()
+            if o not in ORGANS:
+                print("无效器官"); continue
+            msg = p.distribute(o)
+        elif cmd == "6":
+            x = ask(f"  转化多少养分？（现有 {p.nutrient}）> ").strip()
+            if not x.isdigit():
+                print("请输入整数"); continue
+            msg = p.convert_nutrient(int(x))
+        elif cmd == "7":
+            x = ask(f"  合成多少糖？（本次上限 {p.synergize_limit():.1f}；回车=尽力）> ").strip()
+            if x and not x.isdigit():
+                print("请输入整数或直接回车"); continue
+            msg = p.synthesize(int(x) if x else None)
+        elif cmd == "8":
+            x = ask(f"  运多少糖？（糖库 {p.sugar}，可运 {p.movable_sugar()}，本周额度剩 {ALLOC_WEEK_TOTAL - p._alloc_used}；回车=尽力）> ").strip()
+            if x and not x.isdigit():
+                print("请输入整数或直接回车"); continue
+            o2 = ask("  分配给哪个器官？（根/茎/叶）> ").strip()
+            if o2 not in ORGANS:
+                print("无效器官"); continue
+            msg = p.allocate_sugar(p.movable_sugar() if not x else int(x), o2)
+        elif cmd == "9":
+            o3 = ask("  修护哪个器官？（根/茎/叶）> ").strip()
+            if o3 not in ORGANS:
+                print("无效器官"); continue
+            msg = p.heal_organ(o3)
+        elif cmd == "x":
+            msg = p.abort_fruit(c)
+        elif cmd == "10":
+            msg = p.start_fruit(c)
+        elif cmd == "n":
+            pass                       # 结算本身不花行动点
+        else:
+            print("无效命令"); continue
+        if msg:
+            print(f"  · {msg}")
+        if cmd == "n" or p._ap <= 0:
+            if cmd != "n" and p._ap <= 0:
+                print("  （行动点用完，本周自动结算）")
+            c.advance()
+            died = p.tick(c)
+            for line in p._ev_log:          # 事件播报：生效/结束/前兆
+                print(f"  ◇ {line}")
+            snap = p.snapshot(c)          # 结算完刷新快照 = 下一周开始前
+            if p.fruit_msg:
+                print(f"  · {p.fruit_msg}")
+            print(f"[{c.week:>2}周] 结算 → 水{p.water} 养分{p.nutrient} 糖{p.sugar} "
+                  f"土壤水{p.soil_water} 土养分{p.soil_nutrient} 叶{p.health['叶']} "
+                  f"Lv{p.level}({p.stage})")
+            if died:
+                print(died)
+                dead = "、".join(k for k, v in p.health.items() if v <= 0)
+                print("=" * 62)
+                print(f"💀 游戏结束：{p.kind}（{p.region}）在第 {c.week} 周枯死")
+                gone, why = p.death_cause
+                print(f"死因：{dead} 健康归零（{why}）")
+                print(f"最终状态：Lv{p.level}（{p.stage}）   存活 {c.week} 周")
+                p.show(c)
+                break
+        else:
+            print(f"  （本周还剩 {p._ap} 点行动）")
+
+if __name__ == "__main__":
+    main()

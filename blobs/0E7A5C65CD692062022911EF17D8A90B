@@ -1,0 +1,311 @@
+# -*- coding: utf-8 -*-
+"""植物养成 · 音效管理器（V7.9 音效，纯表现层）
+
+边界（写死）：
+  · 不改任何规则数值、结算顺序与存档内容；存档读写只走 save_slots.py。
+  · 只有声音：玩家关掉总开关后 play() 直接返回 False，不产生任何播放。
+  · 2D 版（ui_scene.py）与 3D 版（ui_scene3d.py）共用本模块与同一套素材，
+    界面层只调用 play(name)，不自己碰 AudioSound。
+
+用法：
+    import sfx
+    sfx.init(app)          # main() 里 Ursina() 之后调用一次；出图/验收模式不调
+    sfx.play("cmd_w")      # 任意地方，播放失败静默返回 False
+    sfx.set_enabled(bool) / sfx.set_volume(0..100) / sfx.enabled() / sfx.volume()
+    sfx.loop_play("ev_loop", 0.6) / sfx.loop_stop("ev")   # V7.9 二期：事件期循环底噪（通道 ev）
+    sfx.loop_play("bgm_main", 0.5, ch="bgm") / sfx.loop_play("amb_grassland", 0.45, ch="amb")   # V7.9 三期：BGM / 地域环境底噪
+    sfx.loop_stop()        # V7.9 三期：不传 ch = 停全部循环通道（离局/回菜单）
+
+偏好：程序\\设置.json（玩家本地偏好，不进存档、不进发行包）
+    {"音效": true, "音量": 60, "音乐": true, "环境音": true}   # 「音乐」「环境音」为 V7.9 三期新增分开关；旧文件缺字段按 true 读
+"""
+import os
+import json
+import time
+import random
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+AUDIO_DIR = os.path.join(_HERE, "资源", "音频")
+PREF_PATH = os.path.join(_HERE, "设置.json")
+
+MAX_VOICES = 3        # 同时最多叠 3 路短音效，第 4 路起停最早的一路
+COOLDOWN = 0.08       # 同名音效 80ms 内连发只播一次
+DEFAULT_VOL = 60
+_EXT = (".wav", ".ogg")
+
+
+class _Manager:
+    def __init__(self):
+        self.app = None
+        self.on = True
+        self.vol = DEFAULT_VOL
+        self._snd = {}         # 文件路径 -> AudioSound
+        self._last = {}        # 逻辑名 -> monotonic 时间
+        self._active = []      # 最近播放的 AudioSound（最多 MAX_VOICES）
+        self._loops = {}        # V7.9 三期：循环通道表 通道 -> {"name","vol","snd"}（ch = ev / bgm / amb）
+        self.music = True       # V7.9 三期：背景音乐分开关（设置.json「音乐」）
+        self.amb = True         # V7.9 三期：环境底噪分开关（设置.json「环境音」）
+        self._load_pref()
+
+    def init(self, app=None):
+        self.app = app
+        self._load_pref()
+
+    def _load_pref(self):
+        try:
+            with open(PREF_PATH, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            self.on = bool(d.get("音效", True))
+            self.vol = max(0, min(100, int(d.get("音量", DEFAULT_VOL))))
+            self.music = bool(d.get("音乐", True))
+            self.amb = bool(d.get("环境音", True))
+        except Exception:
+            self.on, self.vol, self.music, self.amb = True, DEFAULT_VOL, True, True
+
+    def save_pref(self):
+        try:
+            with open(PREF_PATH, "w", encoding="utf-8") as f:
+                json.dump({"音效": bool(self.on), "音量": int(self.vol),
+                           "音乐": bool(self.music), "环境音": bool(self.amb)}, f,
+                          ensure_ascii=False, indent=2)
+        except Exception as exc:
+            print("[sfx] 写 设置.json 失败：%r" % exc)
+
+    def _resolve(self, name):
+        base = os.path.join(AUDIO_DIR, name)
+        # 变体：<name>_1 ~ <name>_3，随机取一个，避免机械重复
+        cand = [base + "_%d" % i for i in (1, 2, 3)]
+        alive = [c for c in cand if any(os.path.exists(c + e) for e in _EXT)]
+        if alive:
+            base = random.choice(alive)
+        for e in _EXT:
+            if os.path.exists(base + e):
+                return base + e
+        return None
+
+    def _sound(self, path):
+        if path in self._snd:
+            return self._snd[path]
+        snd = None
+        try:
+            from panda3d.core import Filename
+            try:
+                snd = self.app.loader.loadSfx(Filename.from_os_specific(path))
+            except Exception:
+                snd = self.app.loader.loadSfx(path)
+        except Exception as exc:
+            print("[sfx] 加载失败 %s：%r" % (os.path.basename(path), exc))
+        self._snd[path] = snd
+        return snd
+
+    # ---- V7.9 二期/三期：多通道循环声（ev=事件底噪 / bgm=背景音乐 / amb=地域环境底噪） ----
+    CH_EV, CH_BGM, CH_AMB = "ev", "bgm", "amb"
+
+    def _ch_ok(self, ch):
+        """该通道此刻是否允许出声：总开关 + 音量 > 0 + 分开关（bgm→音乐，amb→环境音）"""
+        if not self.on or self.vol <= 0:
+            return False
+        if ch == self.CH_BGM:
+            return bool(self.music)
+        if ch == self.CH_AMB:
+            return bool(self.amb)
+        return True
+
+    def _ch_volume(self, ch):
+        c = self._loops.get(ch)
+        if not c:
+            return 0.0
+        return max(0.0, min(1.0, (self.vol / 100.0) * c["vol"]))
+
+    def _ch_halt(self, ch):
+        """停掉并丢弃该通道当前循环声（保留 name/vol，供分开关/总开关重新放开时恢复）"""
+        c = self._loops.get(ch)
+        if c and c["snd"] is not None:
+            try:
+                c["snd"].stop()
+                c["snd"].setLoopCount(1)
+            except Exception:
+                pass
+            c["snd"] = None
+
+    def _ch_try_start(self, ch):
+        """按当前开关状态启动通道：同名已在播则只同步音量不重启（幂等）"""
+        c = self._loops.get(ch)
+        if not c or not c["name"] or not self._ch_ok(ch) or self.app is None:
+            return False
+        try:
+            from panda3d.core import AudioSound
+            if c["snd"] is not None and c["snd"].status() == AudioSound.PLAYING:
+                c["snd"].setVolume(self._ch_volume(ch))
+                return True
+        except Exception:
+            pass
+        self._ch_halt(ch)
+        path = self._resolve(c["name"])
+        if not path:
+            return False
+        snd = self._sound(path)
+        if snd is None:
+            return False
+        try:
+            snd.setLoopCount(0)          # 0 = 无限循环
+            snd.setVolume(self._ch_volume(ch))
+            snd.play()
+        except Exception as exc:
+            print("[sfx] 循环播放失败 %s：%r" % (os.path.basename(path), exc))
+            return False
+        c["snd"] = snd
+        return True
+
+    def loop_play(self, name, vol=0.6, ch=CH_EV):
+        """开始/保持一条循环声：同通道同名仍在播只同步音量不重启（幂等）；关开关/静音只记名不播"""
+        c = self._loops.get(ch)
+        if c is None or c["name"] != name:
+            self._ch_halt(ch)
+            c = self._loops[ch] = {"name": name, "vol": float(vol), "snd": None}
+        else:
+            c["vol"] = float(vol)
+        return self._ch_try_start(ch)
+
+    def loop_stop(self, ch=None):
+        """彻底停掉循环声：ch=None 停全部通道（离局）；ch="ev"/"bgm"/"amb" 只停该通道。之后需重新 loop_play"""
+        for k in (list(self._loops) if ch is None else [ch]):
+            c = self._loops.pop(k, None)
+            if c and c["snd"] is not None:
+                try:
+                    c["snd"].stop()
+                    c["snd"].setLoopCount(1)
+                except Exception:
+                    pass
+
+    def play(self, name, vol=1.0, pitch=1.0):
+        if self.app is None or not self.on or self.vol <= 0:
+            return False
+        path = self._resolve(name)
+        if not path:
+            return False
+        now = time.monotonic()
+        if now - self._last.get(name, -9.0) < COOLDOWN:
+            return False
+        snd = self._sound(path)
+        if snd is None:
+            return False
+        try:
+            from panda3d.core import AudioSound
+            self._active = [s for s in self._active if s.status() == AudioSound.PLAYING]
+        except Exception:
+            self._active = []
+        while len(self._active) >= MAX_VOICES:
+            old = self._active.pop(0)
+            try:
+                old.stop()
+            except Exception:
+                pass
+        self._last[name] = now
+        try:
+            snd.setVolume(max(0.0, min(1.0, (self.vol / 100.0) * vol)))
+            snd.setPlayRate(float(pitch))
+            snd.play()
+        except Exception as exc:
+            print("[sfx] 播放失败 %s：%r" % (os.path.basename(path), exc))
+            return False
+        self._active.append(snd)
+        return True
+
+    def set_enabled(self, on):
+        self.on = bool(on)
+        self.save_pref()
+        if not self.on:
+            for ch in list(self._loops):
+                self._ch_halt(ch)                  # 关总开关：所有循环声同停（保留 name，可恢复）
+        else:
+            for ch in list(self._loops):
+                self._ch_try_start(ch)             # 再打开：仍在各通道里的循环声逐条恢复
+
+    def set_volume(self, v):
+        self.vol = max(0, min(100, int(v)))
+        self.save_pref()
+        for ch in list(self._loops):
+            c = self._loops[ch]
+            if c["snd"] is not None:
+                try:
+                    c["snd"].setVolume(self._ch_volume(ch))
+                except Exception:
+                    pass
+
+    def set_music(self, on):
+        """V7.9 三期：背景音乐分开关（只影响 bgm 通道）"""
+        self.music = bool(on)
+        self.save_pref()
+        if self.music:
+            self._ch_try_start(self.CH_BGM)
+        else:
+            self._ch_halt(self.CH_BGM)
+
+    def set_amb(self, on):
+        """V7.9 三期：环境底噪分开关（只影响 amb 通道）"""
+        self.amb = bool(on)
+        self.save_pref()
+        if self.amb:
+            self._ch_try_start(self.CH_AMB)
+        else:
+            self._ch_halt(self.CH_AMB)
+
+    def toggle(self):
+        self.set_enabled(not self.on)
+        return self.on
+
+
+_M = _Manager()
+
+
+def init(app=None):
+    _M.init(app)
+
+
+def play(name, vol=1.0, pitch=1.0):
+    return _M.play(name, vol, pitch)
+
+
+def enabled():
+    return _M.on
+
+
+def volume():
+    return _M.vol
+
+
+def set_enabled(on):
+    _M.set_enabled(on)
+
+
+def set_volume(v):
+    _M.set_volume(v)
+
+
+def toggle():
+    return _M.toggle()
+
+
+def loop_play(name, vol=0.6, ch="ev"):
+    return _M.loop_play(name, vol, ch)
+
+
+def loop_stop(ch=None):
+    _M.loop_stop(ch)
+
+
+def music_on():
+    return _M.music
+
+
+def amb_on():
+    return _M.amb
+
+
+def set_music(on):
+    _M.set_music(on)
+
+
+def set_amb(on):
+    _M.set_amb(on)

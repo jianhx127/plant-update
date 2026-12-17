@@ -1,0 +1,401 @@
+# -*- coding: utf-8 -*-
+r"""《植物养成》V7.9 音效三期合成器 —— 成就提示 + 对局 BGM + 6 地域环境底噪
+
+用法： python gen_sfx_3.py <输出目录>
+听感规格见 版本迭代\V7-当前版\方案\音效设计_三期_方案_r1.md。
+口径：与一/二期同源——C 大调五声音阶，中高音区、灵动活泼轻快、不轰鸣；
+      wav 44.1 kHz / 16-bit / 单声道；循环类（bgm_main、amb_*）全部按整段周期构造，
+      首尾天然相接、不加淡出；外部转 ogg（libvorbis -q:a 4 -map_metadata -1）。
+输出： ach_unlock.wav
+       bgm_main.wav -> bgm_main.ogg
+       amb_grassland.wav / amb_monsoon.wav / amb_rainforest.wav /
+       amb_savanna.wav / amb_alpine.wav / amb_tundra.wav -> 各自 .ogg
+"""
+import os
+import sys
+import wave
+import numpy as np
+
+SR = 44100
+NOTE = {
+    "A2": 110.00, "C3": 130.81, "D3": 146.83, "E3": 164.81, "G3": 196.00, "A3": 220.00,
+    "C4": 261.63, "D4": 293.66, "E4": 329.63, "G4": 392.00, "A4": 440.00,
+    "C5": 523.25, "D5": 587.33, "E5": 659.25, "G5": 783.99, "A5": 880.00,
+    "C6": 1046.50, "D6": 1174.66, "E6": 1318.51, "G6": 1567.98, "A6": 1760.00,
+}
+
+
+def _t(n):
+    return np.arange(n) / SR
+
+
+def bp(x, lo, hi, order=4):
+    n = len(x)
+    X = np.fft.rfft(x)
+    f = np.maximum(np.fft.rfftfreq(n, 1.0 / SR), 1e-6)
+    g = 1.0 / np.sqrt(1.0 + (lo / f) ** (2 * order)) / np.sqrt(1.0 + (f / hi) ** (2 * order))
+    return np.fft.irfft(X * g, n)
+
+
+def pk(x, v=1.0):
+    m = np.max(np.abs(x)) + 1e-12
+    return x * (v / m)
+
+
+def place(buf, x, at):
+    i = int(SR * at)
+    j = min(len(buf), i + len(x))
+    if j > i:
+        buf[i:j] += x[:j - i]
+
+
+def place_wrap(buf, x, at):
+    """环形叠加：超出尾部的部分绕回开头（循环段首尾无缝）"""
+    n = len(buf)
+    i = int(round(SR * at)) % n
+    idx = (i + np.arange(len(x))) % n
+    np.add.at(buf, idx, x)
+
+
+def space(x, mix=0.10, d=0.030, fb=0.45):
+    D = int(SR * d)
+    y = x.copy()
+    for k, g in ((1, mix), (2, mix * fb), (3, mix * fb * fb)):
+        if len(x) > k * D:
+            y[k * D:] += g * x[:-k * D]
+    return y
+
+
+def tone_marimba(f, dur, tau=0.12, amp=1.0, seed=None):
+    n = int(SR * dur)
+    t = _t(n)
+    y = np.zeros(n)
+    for r, a, tk in ((1.0, 1.0, 1.0), (3.98, 0.30, 0.32), (9.20, 0.09, 0.14)):
+        fr = f * r
+        if fr < 17000:
+            y += a * np.sin(2 * np.pi * fr * t) * np.exp(-t / (tau * tk))
+    rng = np.random.default_rng(int(f) % 99991 if seed is None else seed)
+    y += bp(rng.standard_normal(n), 1500, 6000) * np.exp(-t / 0.0035) * 0.12
+    a0 = max(1, int(SR * 0.002))
+    y[:a0] *= np.linspace(0, 1, a0)
+    return amp * pk(y)
+
+
+def tone_bell(f, dur, tau=0.22, amp=1.0, seed=None, bright=1.0):
+    n = int(SR * dur)
+    t = _t(n)
+    y = np.zeros(n)
+    for r, a, tk in ((1.0, 1.0, 1.0), (2.0, 0.32 * bright, 0.70), (2.76, 0.16 * bright, 0.55),
+                     (4.07, 0.07 * bright, 0.40), (5.40, 0.05 * bright, 0.30)):
+        fr = f * r
+        if fr < 16000:
+            y += a * np.sin(2 * np.pi * fr * t + 0.3 * r) * np.exp(-t / (tau * tk))
+    if f * 1.003 < 16000:
+        y += 0.22 * np.sin(2 * np.pi * f * 1.003 * t) * np.exp(-t / (tau * 0.9))
+    rng = np.random.default_rng(int(f) % 99989 if seed is None else seed)
+    y += bp(rng.standard_normal(n), 3000, 9000) * np.exp(-t / 0.0025) * 0.06
+    a0 = max(1, int(SR * 0.0015))
+    y[:a0] *= np.linspace(0, 1, a0)
+    return amp * pk(y)
+
+
+def tone_pluck(f, dur, tau=0.10, amp=1.0, nh=12, seed=None):
+    n = int(SR * dur)
+    t = _t(n)
+    rng = np.random.default_rng(int(f) % 99971 + 7 if seed is None else seed)
+    y = np.zeros(n)
+    for k in range(1, nh + 1):
+        fk = f * k
+        if fk > 15000:
+            break
+        ph = rng.uniform(0, 0.4)
+        y += (1.0 / k ** 1.15) * np.sin(2 * np.pi * fk * t + ph * k) * np.exp(-t / (tau / (1 + 0.25 * (k - 1))))
+    a0 = max(1, int(SR * 0.0015))
+    y[:a0] *= np.linspace(0, 1, a0)
+    return amp * pk(y)
+
+
+def nz(dur, lo, hi, tau, att=0.003, seed=0, amp=1.0, order=4):
+    n = int(SR * dur)
+    t = _t(n)
+    x = bp(np.random.default_rng(seed).standard_normal(n), lo, hi, order)
+    e = np.exp(-t / tau)
+    a0 = max(1, int(SR * att))
+    e[:a0] *= np.linspace(0, 1, a0)
+    return amp * pk(x * e)
+
+
+def hump(dur, lo, hi, att, tau, seed=0, amp=1.0, order=4):
+    n = int(SR * dur)
+    t = _t(n)
+    x = bp(np.random.default_rng(seed).standard_normal(n), lo, hi, order)
+    a = np.clip(t / max(att, 1e-4), 0, 1)
+    e = a * np.exp(-np.maximum(t - att, 0) / tau)
+    return amp * pk(x * e)
+
+
+def la_db(x):
+    n = len(x)
+    N = 1 << (n - 1).bit_length()
+    X = np.fft.rfft(x, N)
+    f = np.fft.rfftfreq(N, 1.0 / SR)
+    f2 = f * f
+    num = (12194.0 ** 2) * (f2 ** 2)
+    den = (f2 + 20.6 ** 2) * np.sqrt((f2 + 107.7 ** 2) * (f2 + 737.9 ** 2)) * (f2 + 12194.0 ** 2)
+    ra = num / (den + 1e-20)
+    P = (np.abs(X) ** 2) * (ra ** 2) * 2.0
+    ms = P.sum() / (N * N)
+    return 10 * np.log10(ms + 1e-20) + 2.0
+
+
+def balance(x, target=-16.2):
+    y = np.asarray(x, dtype=np.float64).copy()
+    y *= 10 ** ((-3.0 - 10 * np.log10(np.mean(y * y) + 1e-20)) / 20.0)
+    for _ in range(12):
+        cur = la_db(y)
+        y = y * (10 ** ((target - cur) / 20.0))
+        y = 0.94 * np.tanh(y / 0.94)
+    return y
+
+
+def finish(x, total=None, fade=0.015, target=-16.2):
+    if total is not None:
+        n = int(SR * total)
+        y = np.zeros(n)
+        m = min(n, len(x))
+        y[:m] = x[:m]
+        x = y
+    b = max(1, int(SR * fade))
+    x[-b:] *= np.linspace(1, 0, b)
+    return balance(x, target)
+
+
+def pnoise(n, lo, hi, seed, order=3):
+    """周期噪声：频谱只取以 n 为周期的整数频点 → 首尾天然相接"""
+    rng = np.random.default_rng(seed)
+    X = rng.standard_normal(n // 2 + 1) + 1j * rng.standard_normal(n // 2 + 1)
+    f = np.fft.rfftfreq(n, 1.0 / SR)
+    f = np.maximum(f, 1e-3)
+    g = 1.0 / np.sqrt(1.0 + (lo / f) ** (2 * order)) / np.sqrt(1.0 + (f / hi) ** (2 * order))
+    y = np.fft.irfft(X * g, n)
+    return y / (np.max(np.abs(y)) + 1e-12)
+
+
+def lfo(n, cycles, phase=0.0):
+    """整段循环的整数周期呼吸包络：0..1"""
+    t = np.arange(n) / float(SR)
+    total = n / float(SR)
+    return 0.5 + 0.5 * np.sin(2 * np.pi * cycles * t / total + phase)
+
+
+def ping(f, dur, tau, amp=1.0, glide=0.0):
+    """短水滴 / 虫鸣点：可带滑音（glide 为结束/起始频率比）"""
+    n = int(SR * dur)
+    t = _t(n)
+    fr = f * (1.0 + (glide - 1.0) * (t / max(dur, 1e-6)))
+    ph = 2 * np.pi * np.cumsum(fr) / SR
+    e = np.exp(-t / tau)
+    a0 = max(1, int(SR * 0.004))
+    e[:a0] *= np.linspace(0, 1, a0)
+    return amp * np.sin(ph) * e
+
+
+def chirp(f0, f1, dur, amp=1.0, vib_hz=0.0, vib_amt=0.0):
+    """鸟鸣短啁啾：f0→f1 滑音 + 可选颤音"""
+    n = int(SR * dur)
+    t = _t(n)
+    u = t / max(dur, 1e-6)
+    fr = f0 + (f1 - f0) * u
+    if vib_hz:
+        fr = fr * (1.0 + vib_amt * np.sin(2 * np.pi * vib_hz * t))
+    ph = 2 * np.pi * np.cumsum(fr) / SR
+    e = np.sin(np.pi * np.clip(u, 0, 1)) ** 1.2 * np.exp(-t / (dur * 0.55))
+    return amp * np.sin(ph) * e
+
+
+# ----------------------------- 三期 8 条 -----------------------------
+def ach_unlock():  # 成就解锁：钟琴上行四音 C5-E5-G5-C6 + 泛光 + 木琴点缀
+    buf = np.zeros(int(SR * 0.92))
+    seq = [(NOTE["C5"], 0.00, 0.80), (NOTE["E5"], 0.075, 0.85),
+           (NOTE["G5"], 0.150, 0.90), (NOTE["C6"], 0.225, 1.00)]
+    for i, (f, at, amp) in enumerate(seq):
+        place(buf, tone_bell(f, 0.46, tau=0.17, amp=amp, seed=401 + i, bright=1.25), at)
+        place(buf, tone_marimba(f, 0.22, tau=0.07, amp=0.30, seed=411 + i), at)
+    place(buf, tone_bell(NOTE["G6"], 0.34, tau=0.13, amp=0.30, seed=421, bright=1.4), 0.30)
+    place(buf, nz(0.16, 5000, 11000, tau=0.06, att=0.004, seed=422, amp=0.14), 0.225)
+    return finish(space(buf, 0.13, 0.034), 0.92, fade=0.06, target=-16.2)
+
+
+BGM_TOTAL = 20.0      # 8 小节 × 4 拍 × 0.625 s（96 BPM）
+BGM_BEAT = 0.625
+
+
+def bgm_main():  # 对局 BGM：C 五声 8 小节轻快循环，木琴主旋律 + 低音 + 暖垫 + 沙锤
+    n = int(SR * BGM_TOTAL)
+    buf = np.zeros(n)
+    e8 = BGM_BEAT / 2.0
+    # 主旋律（木琴）：每小节 8 个八分音符位，音名或 None
+    melody = [
+        "G4", None, "E4", "G4", "A4", None, "G4", "E4",
+        "D4", None, "E4", "G4", "E4", None, "D4", None,
+        "C4", None, "D4", "E4", "G4", None, "E4", "D4",
+        "C4", None, "D4", None, "C4", None, None, None,
+        "G4", None, "A4", "G4", "C5", None, "A4", "G4",
+        "E4", None, "G4", "E4", "D4", None, "E4", None,
+        "G4", "A4", "G4", "E4", "D4", None, "E4", "G4",
+        "D4", None, "E4", None, "C4", None, None, None,
+    ]
+    for k, nm in enumerate(melody):
+        if nm is None:
+            continue
+        at = k * e8
+        vel = 0.62 + 0.12 * (1 if k % 8 == 0 else 0)
+        place_wrap(buf, tone_marimba(NOTE[nm], 0.42, tau=0.13, amp=vel, seed=501 + k), at)
+    # 钟琴泛光：小节头点缀
+    for k, nm in ((4, "E5"), (20, "A5"), (36, "G5"), (52, "E5")):
+        place_wrap(buf, tone_bell(NOTE[nm], 1.2, tau=0.42, amp=0.26, seed=560 + k, bright=0.8), k * e8)
+    # 低音（拨弦）：每小节 1、3 拍
+    bass = ["C3", "C3", "A2", "A2", "C3", "C3", "G3", "G3"]
+    for b, nm in enumerate(bass):
+        for beat, amp in ((0.0, 0.62), (2.0, 0.40)):
+            at = b * 4 * BGM_BEAT + beat * BGM_BEAT
+            place_wrap(buf, tone_pluck(NOTE[nm], 1.1, tau=0.26, amp=amp, nh=5, seed=580 + b * 2 + int(beat)), at)
+    # 暖垫：两小节一换的和声长音（C3+G3 / A2+E3 / C3+G3 / G3+D4），带整周期颤音
+    t = np.arange(n) / float(SR)
+    pad_plan = [(0.0, 2.6, "C3", "G3"), (5.0, 2.6, "A2", "E3"), (10.0, 2.6, "C3", "G3"), (15.0, 2.6, "G3", "D4")]
+    for ci, (start, dur, f1, f2) in enumerate(pad_plan):
+        m = int(SR * dur)
+        tt = _t(m)
+        env = np.clip(tt / 0.5, 0, 1) * np.clip((dur - tt) / 0.6, 0, 1)
+        y = (np.sin(2 * np.pi * NOTE[f1] * tt) * 0.8 + 0.45 * np.sin(2 * np.pi * NOTE[f2] * tt)
+             + 0.18 * np.sin(2 * np.pi * NOTE[f1] * 2 * tt))
+        y *= env * (0.82 + 0.18 * np.sin(2 * np.pi * 0.8 * tt + ci))
+        place_wrap(buf, y * 0.20, start)
+    # 沙锤：反拍轻「沙」（高频噪声短点，音量很低）
+    for k in range(int(BGM_TOTAL / e8)):
+        at = k * e8 + 0.02
+        amp = 0.11 if k % 2 == 1 else 0.05
+        place_wrap(buf, nz(0.05, 5000, 10500, tau=0.012, att=0.002, seed=700 + k, amp=amp), at)
+    return balance(buf, -17.0)   # 循环曲不加淡出，先平衡；ffmpeg 转 ogg
+
+
+def _amb_wrap(y, target):
+    return balance(y, target)
+
+
+def amb_grassland():  # 温带草原：微风拂草 + 远处零星虫鸣（5.0 s）
+    n = int(SR * 5.0)
+    t = np.arange(n) / float(SR)
+    y = 0.58 * pnoise(n, 250, 1200, 1001, order=3) * (0.55 + 0.45 * lfo(n, 2, 0.3))
+    y += 0.24 * pnoise(n, 1500, 4200, 1002, order=3) * (0.40 + 0.60 * lfo(n, 3, 1.1))
+    rng = np.random.default_rng(1003)
+    for i in range(9):                       # 虫鸣点：4.1~5.0 kHz 短促
+        at = float(rng.uniform(0, 5.0))
+        f = float(rng.uniform(4100, 5000))
+        place_wrap(y, ping(f, 0.045, 0.010, amp=0.10 + 0.05 * rng.random(), glide=1.04), at)
+    for i in range(3):                       # 草叶沙沙团
+        at = float(rng.uniform(0, 5.0))
+        place_wrap(y, hump(0.6, 900, 3200, 0.18, 0.20, seed=1010 + i, amp=0.16), at)
+    return _amb_wrap(y, -18.0)
+
+
+def amb_monsoon():  # 温带季风：轻风 + 间歇细雨点（5.0 s）
+    n = int(SR * 5.0)
+    y = 0.52 * pnoise(n, 300, 1600, 1101, order=3) * (0.50 + 0.50 * lfo(n, 2, 0.6))
+    y += 0.26 * pnoise(n, 2800, 7800, 1102, order=3) * (0.35 + 0.65 * lfo(n, 1, 0.0))
+    rng = np.random.default_rng(1103)
+    for i in range(26):                      # 雨点：1.2~2.6 kHz 极短滴答
+        at = float(rng.uniform(0, 5.0))
+        f = float(rng.uniform(1200, 2600))
+        place_wrap(y, ping(f, 0.05, 0.012, amp=0.10 + 0.08 * rng.random(), glide=0.94), at)
+    for i in range(3):                       # 叶面轻响
+        at = float(rng.uniform(0, 5.0))
+        place_wrap(y, hump(0.5, 1500, 4500, 0.10, 0.16, seed=1110 + i, amp=0.14), at)
+    return _amb_wrap(y, -18.0)
+
+
+def amb_rainforest():  # 热带雨林：湿热底噪 + 绵密雨沙 + 两次短鸟鸣（6.0 s）
+    n = int(SR * 6.0)
+    y = 0.42 * pnoise(n, 180, 900, 1201, order=3) * (0.55 + 0.45 * lfo(n, 2, 0.2))
+    y += 0.40 * pnoise(n, 2600, 7600, 1202, order=3) * (0.45 + 0.55 * lfo(n, 3, 0.8))
+    rng = np.random.default_rng(1203)
+    for i in range(34):                      # 雨滴
+        at = float(rng.uniform(0, 6.0))
+        f = float(rng.uniform(1100, 2900))
+        place_wrap(y, ping(f, 0.06, 0.014, amp=0.10 + 0.08 * rng.random(), glide=0.92), at)
+    for i, at in enumerate((0.9, 4.1)):      # 短鸟鸣：两声一组的轻啁啾
+        f0 = 2150 if i == 0 else 2450
+        place_wrap(y, chirp(f0, f0 * 1.32, 0.11, amp=0.16, vib_hz=28, vib_amt=0.02), at)
+        place_wrap(y, chirp(f0 * 1.12, f0 * 1.42, 0.09, amp=0.13, vib_hz=30, vib_amt=0.02), at + 0.16)
+    return _amb_wrap(y, -18.0)
+
+
+def amb_savanna():  # 热带稀树草原：干热风 + 极轻沙粒 + 蝉鸣质感（5.0 s）
+    n = int(SR * 5.0)
+    t = np.arange(n) / float(SR)
+    y = 0.62 * pnoise(n, 500, 2400, 1301, order=3) * (0.50 + 0.50 * lfo(n, 2, 1.0))
+    y += 0.16 * pnoise(n, 3600, 7200, 1302, order=3) * (0.45 + 0.55 * lfo(n, 1, 0.4))
+    # 蝉鸣：3.9~4.5 kHz 窄带噪声 × 42 Hz 振翅调幅 × 徐起徐落（4 整周期）
+    cic = pnoise(n, 3900, 4500, 1303, order=2) * (0.5 + 0.5 * np.sin(2 * np.pi * 42.0 * t))
+    cic *= np.clip(np.sin(np.pi * 4 * t / 5.0), 0, 1) ** 2
+    y += 0.13 * cic
+    return _amb_wrap(y, -18.0)
+
+
+def amb_alpine():  # 温带高山：冷风低底 + 一道轻风啸（5.4 s）
+    n = int(SR * 5.4)
+    y = 0.60 * pnoise(n, 120, 500, 1401, order=3) * (0.55 + 0.45 * lfo(n, 2, 0.5))
+    y += 0.34 * pnoise(n, 350, 1500, 1402, order=3) * (0.40 + 0.60 * lfo(n, 1, 0.0))
+    y += 0.20 * pnoise(n, 850, 1150, 1403, order=4) * lfo(n, 1, 1.2) ** 1.5   # 风啸
+    rng = np.random.default_rng(1404)
+    for i in range(3):                       # 空旷回响气团
+        at = float(rng.uniform(0, 5.4))
+        place_wrap(y, hump(0.7, 600, 2000, 0.22, 0.22, seed=1410 + i, amp=0.12), at)
+    return _amb_wrap(y, -18.0)
+
+
+def amb_tundra():  # 极地苔原：深冷风底 + 细啸 + 零星冰晶轻响（5.6 s）
+    n = int(SR * 5.6)
+    y = 0.66 * pnoise(n, 90, 420, 1501, order=3) * (0.55 + 0.45 * lfo(n, 2, 0.9))
+    y += 0.26 * pnoise(n, 500, 1400, 1502, order=3) * (0.35 + 0.65 * lfo(n, 1, 0.3))
+    y += 0.12 * pnoise(n, 1500, 2400, 1503, order=4) * lfo(n, 1, 2.0) ** 2
+    for i, at in enumerate((1.1, 2.6, 3.9, 5.0)):   # 冰晶轻响：极轻极短的高音点
+        f = (3200, 3900, 3500, 4300)[i]
+        place_wrap(y, ping(f, 0.05, 0.012, amp=0.07, glide=1.02), at)
+    return _amb_wrap(y, -18.0)
+
+
+SOUNDS = [
+    ("ach_unlock", ach_unlock), ("bgm_main", bgm_main),
+    ("amb_grassland", amb_grassland), ("amb_monsoon", amb_monsoon),
+    ("amb_rainforest", amb_rainforest), ("amb_savanna", amb_savanna),
+    ("amb_alpine", amb_alpine), ("amb_tundra", amb_tundra),
+]
+
+
+def write_wav(path, x):
+    y = np.clip(x, -1.0, 1.0)
+    pcm = (y * 32767.0).astype("<i2")
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(pcm.tobytes())
+
+
+def main(out_dir):
+    os.makedirs(out_dir, exist_ok=True)
+    total = 0
+    for name, fn in SOUNDS:
+        x = fn()
+        p = os.path.join(out_dir, name + ".wav")
+        write_wav(p, x)
+        sz = os.path.getsize(p)
+        total += sz
+        print("%-16s %6.2fs  %8d B  LA=%6.2f dBFS  peak=%.3f" % (
+            name, len(x) / SR, sz, la_db(x), float(np.max(np.abs(x)))))
+    print("TOTAL %d files, %d bytes (%.2f MB)" % (len(SOUNDS), total, total / 1024 / 1024))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1] if len(sys.argv) > 1 else "_out")

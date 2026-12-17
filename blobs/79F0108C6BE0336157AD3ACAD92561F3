@@ -1,0 +1,49 @@
+# -*- coding: utf-8 -*-
+"""植物养成 V7 启动外壳（配合 植物养成_V7.bat 使用，pythonw 无控制台）
+
+放在项目根目录、名称全 ASCII：bat 里的中文会被 cmd 按 GBK 解码成乱码，
+所以 bat 只负责用 %~dp0 拼出本文件路径，真正的目录切换在这里做。
+
+pythonw.exe 没有控制台，脚本异常会静默消失，玩家只看到窗口闪一下。
+这里把 traceback 写进 程序\启动错误.txt，并弹一个系统消息框，
+让「打不开」至少有一个可读的原因。
+"""
+import os
+import sys
+import traceback
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+APP = os.path.join(HERE, "程序")
+os.chdir(APP)
+sys.path.insert(0, APP)
+
+LOG = os.path.join(APP, "启动错误.txt")
+
+
+def fail(msg):
+    try:
+        with open(LOG, "w", encoding="utf-8") as f:
+            f.write(msg)
+    except Exception:
+        pass
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(
+            0, msg[-1400:], "植物养成 V7 · 启动失败", 0x10)
+    except Exception:
+        pass
+
+
+if os.path.exists(LOG):
+    try:
+        os.remove(LOG)
+    except OSError:
+        pass
+
+try:
+    import ui_scene
+    ui_scene.main()
+except SystemExit:
+    pass
+except BaseException:
+    fail(traceback.format_exc())
