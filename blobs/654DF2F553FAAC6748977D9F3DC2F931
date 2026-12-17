@@ -1,0 +1,970 @@
+# -*- coding: utf-8 -*-
+"""玩法操作界面临时自测台：把存档目录指到临时目录，绝不碰真实档。
+
+用法：
+    set SEQ=1,1,1,1 && python _ops_test.py --slot 3
+跑完打印 MODE / DIRTY / LOG / SUB / 植株数值 / 槽文件指纹。
+"""
+import os
+import sys
+import json
+import glob
+import shutil
+import hashlib
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+os.chdir(HERE)
+
+TMP = tempfile.mkdtemp(prefix="ops_test_")
+
+import save_slots as SV
+
+SV.SAVE_DIR = os.path.join(TMP, "存档")
+SV.BACKUP_DIR = os.path.join(SV.SAVE_DIR, "备份")
+SV.RECYCLE_DIR = os.path.join(SV.SAVE_DIR, "回收站")
+for d in (SV.SAVE_DIR, SV.BACKUP_DIR, SV.RECYCLE_DIR):
+    os.makedirs(d, exist_ok=True)
+
+SRC = os.path.join(HERE, "存档")
+for n in sorted(os.listdir(SRC)):
+    p = os.path.join(SRC, n)
+    if os.path.isfile(p) and n.endswith(".json"):
+        shutil.copy2(p, os.path.join(SV.SAVE_DIR, n))
+
+import stage1
+
+stage1.SAVE_PATH = os.path.join(TMP, "单档.json")
+stage1.DEX_PATH = os.path.join(TMP, "图鉴.json")   # 否则果实成熟会把图鉴写进真实目录
+stage1.ACH_PATH = os.path.join(TMP, "成就.json")   # V7.9 成就：只在临时文件上跑，不碰真实 成就.json
+SV.NAME_PATH = os.path.join(SV.SAVE_DIR, "名册.json")   # V7.9-r2：名册也落临时目录（CHECK 52 调 SV.delete 会写名册，防写脏真实 程序\存档\名册.json）
+SV.LEGACY = os.path.join(TMP, "存档.json")         # 防 migrate_legacy 读到程序目录里的真实单档
+
+# 清场后真实 存档 可能为空：从最近一次归档自举测试档，否则 PATCH 与 --slot 全部失效。
+# 必须在 stage1 重定向之后——SV.new_game 会经 SAVE_PATH 落盘。
+import re as _re
+
+
+def _has_save():
+    return any(n.endswith(".json") for n in os.listdir(SV.SAVE_DIR))
+
+
+if not _has_save():
+    _zips = sorted(glob.glob(os.path.join(HERE, "归档_存档_*.zip")))
+    if os.environ.get("OPS_NO_ARCHIVE") == "1":
+        _zips = []            # 强制跳过归档解包，验「连归档都没有」的兜底
+    if _zips:
+        import zipfile
+        with zipfile.ZipFile(_zips[-1]) as _z:
+            for _n in _z.namelist():
+                _b = os.path.basename(_n)
+                if _re.match(r"^存档[1-3]\.json$", _b):   # 只取三槽本体，别把 .bak/回收站 塞进槽目录
+                    with _z.open(_n) as _s, open(os.path.join(SV.SAVE_DIR, _b), "wb") as _o:
+                        shutil.copyfileobj(_s, _o)
+        print("[test] 自举：从 %s 取回测试档" % os.path.basename(_zips[-1]))
+    if not _has_save():                                    # 归档也没了才新建基准档
+        for _i in (1, 2, 3):
+            SV.new_game(_i, "绿萝", "亚洲温带季风")
+        print("[test] 自举：新建槽1-3 基准档（无挂果，测 29/失败需另造）")
+
+# BADSLOT="4" → 在临时目录里造一个坏档，用来验「读档失败只能留演示态」这条分支
+for item in [s for s in os.environ.get("BADSLOT", "").split(",") if s]:
+    fp = os.path.join(SV.SAVE_DIR, "存档%s.json" % item)
+    with open(fp, "w", encoding="utf-8") as f:
+        f.write('{"品种": "坏档", "周数": "不是数字"')
+    print("[test] 坏档 存档%s.json" % item)
+
+# PATCH="3:土壤含水量=400|3:体内水分=10" → 只改临时副本，用于造验收前置状态
+for item in [s for s in os.environ.get("PATCH", "").split("|") if s]:
+    slot_s, kv = item.split(":", 1)
+    k, v = kv.split("=", 1)
+    fp = os.path.join(SV.SAVE_DIR, "存档%s.json" % slot_s)
+    with open(fp, "r", encoding="utf-8") as f:
+        snap = json.load(f)
+    snap[k] = json.loads(v)
+    with open(fp, "w", encoding="utf-8") as f:
+        json.dump(snap, f, ensure_ascii=False)
+    print("[test] 补丁 %s.%s=%s" % (slot_s, k, v))
+
+import ui_scene as ui
+
+SEQ = os.environ.get("SEQ", "")
+os.environ["UI_SCRIPT"] = SEQ or ("," if os.environ.get("CHECK") else "")
+
+
+def md5_of(i):
+    try:
+        with open(SV.slot_path(i), "rb") as f:
+            return hashlib.md5(f.read()).hexdigest()[:8]
+    except Exception:
+        return "-"
+
+
+def week_of(i):
+    try:
+        with open(SV.slot_path(i), "r", encoding="utf-8") as f:
+            return json.load(f).get("周数")
+    except Exception as exc:
+        return "读不出:%s" % exc
+
+
+before = (md5_of(1), md5_of(2), md5_of(3))
+before_wk = (week_of(1), week_of(2), week_of(3))
+print("[test] 临时目录", TMP, "| SEQ", SEQ)
+try:
+    ui.main()
+except SystemExit:                 # Ursina 的 application.quit() 走 sys.exit
+    pass
+print("[test] MODE=%s SLOT=%s DIRTY=%s" % (ui.MODE, ui.SLOT, ui.DIRTY))
+print("[test] LOG=%r" % (ui.LOG,))
+print("[test] SUB=%r" % (ui.SUB,))
+p = ui.CUR_PLANT
+if p:
+    print("[test] 植株 水%.1f 养%.1f 糖%.1f ap%d 点%d 盾%d 卷叶%s 挂果周%d 等级%d"
+          % (p.water, p.nutrient, p.sugar, p.ap, p.points, p._shield,
+             p._curled, p.fruit_week_index(), p.level))
+    print("[test] 时钟第 %d 周 | HUD 等级 %s 周 %s"
+          % (ui.CUR_CLOCK.week, ui.HUD_META.get("等级"), ui.HUD_META.get("周数")))
+else:
+    print("[test] 无常驻植株（演示态）")
+after = (md5_of(1), md5_of(2), md5_of(3))
+after_wk = (week_of(1), week_of(2), week_of(3))
+print("[test] 槽文件 md5 前%s 后%s" % (before, after))
+print("[test] 周数 前%s 后%s" % (before_wk, after_wk))
+
+# ---------------- 补测钩子（CHECK=11 / 19 / 23 / 24） ----------------
+CHECK = os.environ.get("CHECK", "")
+
+
+def _back_to_game(slot=2):
+    """SEQ 里的 escape 会把人送回菜单；要验游戏内交互先回游戏态。"""
+    if ui.MODE != "game" or ui.CUR_PLANT is None:
+        ui.enter_game(slot)
+    assert ui.MODE == "game" and ui.CUR_PLANT is not None, "回不到游戏态（SLOT=%s）" % ui.SLOT
+
+
+def _side_row(i):
+    """抽屉第 i 行（0 起）的 UI 纵坐标：标题 36 + 每行 36（r6b 起行高 38→36）。
+    P1-r6 起 SIDE_TOP 常量改为 side_top() 函数（HUD 展开时抽屉整体下移 36px），
+    这里必须跟着调用函数，否则命中点会差一整行、点错行。"""
+    return ui.side_top() - (36 + 36 * i + 16) * ui.U
+
+
+if CHECK == "11":
+    # 演示态：无植株、SLOT=0（等同 --shoot 的起步态）
+    ui.CUR_PLANT = None
+    ui.CUR_CLOCK = None
+    ui.SLOT = 0
+    ui.LOG.clear()
+    assert ui.do_action("1") is False, "演示态 do_action 不该消费按键"
+    assert ui.LOG == [], ui.LOG
+    old = ui.STATE["kind"]
+    ui.cycle("1")
+    assert ui.STATE["kind"] != old, "演示态按 1 应换品种"
+    assert ui.LOG == [], ui.LOG
+    print("[check] 11 通过：do_action 不消费、cycle 已换品种 %s→%s、日志空"
+          % (old, ui.STATE["kind"]))
+elif CHECK == "19":
+    ui.scene.sub_layer.enabled = True
+    ui.scene.show(True)
+    assert ui.scene.sub_layer.enabled is False, "首帧 sub_layer 没关"
+    assert ui.scene.env.enabled == bool(ui.CUR_PLANT), "首帧 env 状态不对"
+    print("[check] 19 通过：show(True) 当帧 sub_layer=False、env=%s"
+          % ui.scene.env.enabled)
+elif CHECK == "23":
+    ui.LOG.clear()
+    ui.log_line("主行\n⚠ 行")
+    ui.log_line("主行\n⚠ 行")
+    assert ui.LOG == ["主行", "⚠ 行"], ui.LOG
+    print("[check] 23 通过：%r" % (ui.LOG,))
+elif CHECK == "24":
+    ui.LOG.clear()
+    for x in ("事件甲", "事件乙", "⚠ 危险"):
+        ui.log_line(x)
+    assert len(ui.LOG) == 3 and ui.LOG[0] == "⚠ 危险", ui.LOG
+    print("[check] 24 通过：%r" % (ui.LOG,))
+elif CHECK == "30":
+    # 结算死亡：日志面板随场景隐藏，死因必须落进存档列表屏自己的底栏
+    ui.go_slots()
+    assert ui.slots is not None, "存档列表屏没建出来"
+    seen = []
+    _bh = ui.build_hint
+
+    def _spy(txt, *a, **k):
+        seen.append(txt)
+        return _bh(txt, *a, **k)
+
+    ui.build_hint = _spy
+    try:
+        ui.slots.note = "测试：本株已枯死（缺水）"
+        ui.slots.refresh()
+        assert any("枯死" in s for s in seen), "note 没进底栏渲染：%r" % seen
+        seen.clear()
+        ui.slots.note = ""
+        ui.slots.refresh()
+        assert not any("枯死" in s for s in seen), "note 清了底栏还挂着：%r" % seen
+    finally:
+        ui.build_hint = _bh
+    ui.slots.note = "测试：本株已枯死（缺水）"
+    ui.slots.key("escape")
+    assert ui.slots.note == "", "按键后 note 没清"
+    print("[check] 30 通过：死亡提示进底栏、清空即消失、按键即清")
+elif CHECK == "31":
+    # 坏档直启：只能留演示态，SLOT 必须回 0，否则 1-4 全被只读守卫拦掉
+    ui.enter_game(4)
+    assert ui.MODE == "game", ui.MODE
+    assert ui.SLOT == 0, "坏档进档后 SLOT=%s，应为 0" % ui.SLOT
+    assert ui.CUR_PLANT is None, "坏档不该有常驻植株"
+    old = ui.STATE["kind"]
+    ui.cycle("1")
+    assert ui.STATE["kind"] != old, "演示态按 1 没换品种"
+    print("[check] 31 通过：坏档留演示态、SLOT=0、按 1 已换品种 %s→%s"
+          % (old, ui.STATE["kind"]))
+elif CHECK == "32":
+    # 回退文案透出：无备份要写明原因，成功要报成功文案（改 3）
+    ui.go_slots()
+    ui.slots.hot = 1
+    ui.slots.key("r")                 # 槽1 无备份：早退路径也必须上屏
+    assert "没有备份" in (ui.slots.note or ""), ui.slots.note
+    print("[check] 32a 通过：%r" % ui.slots.note)
+    with open(SV.slot_path(1), "r", encoding="utf-8") as f:
+        snap = json.load(f)
+    with open(os.path.join(SV.BACKUP_DIR, "存档1.bak.json"), "w", encoding="utf-8") as f:
+        json.dump(snap, f, ensure_ascii=False)
+    ui.slots.note = ""
+    ui.slots.hot = 1
+    ui.slots.key("r")                 # 有备份且未损坏 → 只进二次确认
+    ui.slots.key("r")                 # 再按一次才真回退
+    assert "已恢复备份" in (ui.slots.note or ""), ui.slots.note
+    print("[check] 32b 通过：%r" % ui.slots.note)
+elif CHECK == "33":
+    # A4 死亡输入锁：死亡分支必须置锁，锁内按键一律丢弃。
+    # 测试台每键实际 1.4s（渲染+落盘），0.8s 窗口靠 SEQ 节拍物理上命中不了，
+    # 所以这里直接调 handle_key 验机制，而不是靠送键间隔。
+    if ui._INPUT_LOCK <= 0:
+        # PATCH 造死会先被「死档拒进」拦住，走不到死亡分支；
+        # 这里回一次游戏态，把根压到地下再结算，复现玩家把植株养死的那条路径。
+        ui.enter_game(2)              # SEQ 可能已经把人送回菜单，先回游戏态
+        assert ui.MODE == "game" and ui.CUR_PLANT is not None, "33 回不到游戏态"
+        ui.CUR_PLANT._health["根"] = -999.0
+        ui.SIDE["open"] = True         # 抽屉开着也不该拦 Enter（r3 起 Enter 始终结算）
+        ui._DEBOUNCE.update(k=None, t=-9.0)
+        ui.handle_key("enter")
+    assert ui.MODE == "slots", "33 需要死亡后的 slots 态，实际 %s" % ui.MODE
+    assert ui._INPUT_LOCK > 0, "死亡分支没有置输入锁"
+    print("[check] 33a 通过：死亡后 _INPUT_LOCK=%.2f（T=%.2f）" % (ui._INPUT_LOCK, ui.T))
+    ui._INPUT_LOCK = ui.T + 5.0
+    slot_before, mode_before = ui.SLOT, ui.MODE
+    ui.handle_key("1")
+    assert ui.MODE == mode_before and ui.SLOT == slot_before, \
+        "锁内按 1 把 MODE/SLOT 改成了 %s/%s" % (ui.MODE, ui.SLOT)
+    print("[check] 33b 通过：锁内送 1 后 MODE=%s SLOT=%s 未变" % (ui.MODE, ui.SLOT))
+elif CHECK == "34":
+    # A1 健康行：最低器官必须进 HUD 指纹，否则「平均不变、最低变了」会命中旧图
+    ui.HUD_META.update(健康=66.6, 健康最低=0.0, 最低器官="叶")
+    parts = ui._hud_parts()
+    assert 0 in parts and "叶" in parts, parts
+    t1 = ui.build_hud(ui.STATE["kind"], ui.STATE["terrain"], ui.STATE["stage"])
+    t2 = ui.build_hud(ui.STATE["kind"], ui.STATE["terrain"], ui.STATE["stage"])
+    assert t1 is not None and t1 is t2, "同一指纹没有命中内存纹理"
+    print("[check] 34 通过：健康最低/最低器官进指纹、同图复用（%d 张在内存）"
+          % len(ui._TEX_MEM))
+elif CHECK == "35":
+    # A7 日志三行：70 字文案不抛异常，且同文案命中内存纹理
+    txt = ("🍎 第 3 周果实成熟：得分 5/6 （抽中概率 12%） → 【极品】，"
+           "三器官效率 +0.03（累计 +0.03）　图鉴 1/12（雪松 已收极品）")
+    t1 = ui.build_log_row(txt)
+    t2 = ui.build_log_row(txt)
+    assert t1 is not None and t1 is t2, "同文案没有命中内存纹理"
+    print("[check] 35 通过：%d 字文案可渲染、命中内存（%d 张在内存）"
+          % (len(txt), len(ui._TEX_MEM)))
+elif CHECK == "36":
+    # A② 撤调参后按 w 必须吸水，不许再把档改成新品种
+    _back_to_game()
+    p = ui.CUR_PLANT
+    kind0 = ui.STATE["kind"]
+    w0, ap0 = p.water, p.ap
+    md5_0 = md5_of(ui.SLOT)
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui.handle_key("w")
+    assert ui.STATE["kind"] == kind0, "按 w 把品种改了：%s→%s" % (kind0, ui.STATE["kind"])
+    assert p.water > w0, "按 w 没吸水：水 %.1f→%.1f" % (w0, p.water)
+    assert p.ap == ap0 - 1, "按 w 没扣行动点：%d→%d" % (ap0, p.ap)
+    assert md5_of(ui.SLOT) == md5_0, "未结算就写了槽文件"
+    print("[check] 36 通过：品种 %s 未变、水 %.0f→%.0f、ap %d→%d、槽 md5 未变"
+          % (kind0, w0, p.water, ap0, p.ap))
+elif CHECK == "37":
+    # A③ 撤调参后按 t 弹蒸腾层（撤之前这键会被 cycle 抢去换品种）
+    _back_to_game()
+    kind0 = ui.STATE["kind"]
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui.handle_key("t")
+    assert ui.STATE["kind"] == kind0, "按 t 把品种改了"
+    assert ui.SUB["mode"] == 1 and ui.SUB["cmd"] == "transpire", ui.SUB
+    print("[check] 37 通过：按 t 弹「%s」浮层、品种未变" % ui.SUB["cmd"])
+elif CHECK == "38":
+    # A④ 演示态：只改内存 STATE，真实 存档 目录项数与 md5 全不变
+    def _snap(d):
+        fs = sorted(glob.glob(os.path.join(d, "*.json")))
+        out = []
+        for f in fs:
+            with open(f, "rb") as fh:
+                out.append(hashlib.md5(fh.read()).hexdigest()[:8])
+        return (len(fs), out)
+
+    real = os.path.join(HERE, "存档")
+    b0 = _snap(real)
+    ui.CUR_PLANT, ui.CUR_CLOCK, ui.SLOT = None, None, 0
+    k0, t0 = ui.STATE["kind"], ui.STATE["terrain"]
+    ui.cycle("1")
+    ui.cycle("left")
+    assert ui.STATE["kind"] != k0, "演示态按 1 没换品种"
+    assert ui.STATE["terrain"] != t0, "演示态按 ← 没换地域"
+    assert _snap(real) == b0, "演示态改品种动了真实存档目录：%r→%r" % (b0, _snap(real))
+    print("[check] 38 通过：品种 %s→%s、地域 %s→%s，真实存档 %d 项不变"
+          % (k0, ui.STATE["kind"], t0, ui.STATE["terrain"], b0[0]))
+elif CHECK == "39":
+    # B：点抽屉行 = 按对应键；AP 为 0 时只出提示、不扣不改
+    _back_to_game()
+    p = ui.CUR_PLANT
+    ui.SIDE["open"] = True
+    ui.render_ops()
+    w0, ap0 = p.water, p.ap
+    ui.LOG.clear()
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui._game_click_at(ui.SIDE_X + 0.1, _side_row(0))       # 第 1 行 = w 吸水
+    assert p.water > w0 and p.ap == ap0 - 1, "点第 1 行没吸水：水%.1f→%.1f ap%d→%d" % (
+        w0, p.water, ap0, p.ap)
+    assert ui.LOG and "吸收" in ui.LOG[0], ui.LOG
+    print("[check] 39a 通过：点抽屉第 1 行 水%.0f→%.0f ap%d→%d LOG=%r"
+          % (w0, p.water, ap0, p.ap, ui.LOG[0]))
+    p._ap = 0
+    ap_x, w_x = p.ap, p.water
+    ui.LOG.clear()
+    ui.T += 0.3
+    ui._game_click_at(ui.SIDE_X + 0.1, _side_row(0))
+    assert p.ap == ap_x and p.water == w_x, "AP=0 点抽屉仍改了数值"
+    assert ui.LOG and "行动点" in ui.LOG[0], "AP=0 点抽屉没给提示：%r" % ui.LOG
+    print("[check] 39b 通过：AP=0 点抽屉不改数值、提示 %r" % ui.LOG[0])
+elif CHECK == "40":
+    # B：浮层点位、点面板外关层、返回钮与右键 = ESC
+    _back_to_game()
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui.handle_key("t")
+    if ui.SUB["mode"]:
+        iy = 128                                  # 第 2 档 106-152
+        ap0 = ui.CUR_PLANT.ap
+        ui.T += 0.3
+        ui._game_click_at(0.0, -0.02 - (iy - 120) * ui.U)
+        assert ui.SUB["mode"] == 0, "点档位没关层"
+        assert ui.CUR_PLANT.ap == ap0 - 1, "点档位没执行：ap %d→%d" % (ap0, ui.CUR_PLANT.ap)
+        print("[check] 40a 通过：点第 2 档即执行并关层，ap%d→%d" % (ap0, ui.CUR_PLANT.ap))
+        ui.T += 0.3
+        ui.handle_key("t")
+        ui.T += 0.3
+        ui._game_click_at(0.0, -0.30)             # 面板外
+        assert ui.SUB["mode"] == 0, "点面板外没关层"
+        print("[check] 40b 通过：点面板外关层")
+    ui.DIRTY = False
+    # r3 起抽屉不占任何键：抽屉展开时点返回钮 = ESC = 直接返回，一下就走，不需要先收抽屉
+    ui.SIDE["open"] = True
+    ui.render_ops()
+    ui.T += 0.3
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui._game_click_at(ui.GBACK_POS[0], ui.GBACK_POS[1])
+    assert ui.MODE == "slots", "抽屉展开时点返回钮没一下回菜单：MODE=%s" % ui.MODE
+    print("[check] 40c 通过：抽屉展开时点返回钮直接回菜单（不再需要先收抽屉）")
+    _back_to_game()
+    ui.SIDE["open"] = False
+    ui.DIRTY = True
+    ui._ESC_CONFIRM["on"] = False
+    ui.T += 0.3
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui._game_click_at(0.0, 0.0, right=True)       # 空白处右键
+    assert ui.MODE == "game" and ui._ESC_CONFIRM["on"], "有改动时第一下右键不该退"
+    ui.T += 0.3
+    ui._game_click_at(0.0, 0.0, right=True)
+    assert ui.MODE == "slots", "第二下右键没退"
+    print("[check] 40d 通过：右键=ESC，有改动要两下")
+elif CHECK == "41":
+    # B：换到 16:10（1280×800）后，像素→UI→命中区仍指同一行（抽屉第 3 行 = 卷叶）
+    _back_to_game()
+    ui.SIDE["open"] = True
+    ui.render_ops()
+    w, h = 1280.0, 800.0
+    asp = w / h
+    i = 2                                     # 第 3 行 = c 卷叶，0 点，状态可判
+    ux = ui.SIDE_X + 0.1
+    uy = _side_row(i)
+    px = (ux / asp + 0.5) * w
+    py = (0.5 - uy) * h
+    ux2 = (px / w - 0.5) * asp
+    uy2 = 0.5 - py / h
+    assert abs(ux2 - ux) < 1e-9 and abs(uy2 - uy) < 1e-9, "像素往返不等"
+    ui.CUR_PLANT._curled = False
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui._game_click_at(ux2, uy2)
+    assert ui.CUR_PLANT._curled is True, "16:10 坐标下没命中抽屉第 3 行"
+    print("[check] 41 通过：1280×800（16:10）像素往返命中抽屉第 3 行（卷叶）")
+elif CHECK == "42":
+    # 同键单次执行：同帧第二次必须被 120ms 防抖丢弃
+    _back_to_game()
+    p = ui.CUR_PLANT
+    p._ap = 3
+    p._water = 50.0
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui.handle_key("w")
+    assert p.ap == 2 and p.water > 50.0, "按 w 没吸水/没扣点：水%.1f ap%d" % (p.water, p.ap)
+    w1 = p.water
+    ui.handle_key("w")                        # 同一 T，间隔 0
+    assert p.water == w1 and p.ap == 2, "同帧第二次没被防抖拦：水%.1f ap%d" % (p.water, p.ap)
+    print("[check] 42 通过：w 水50→%.1f ap3→2，同帧重复被丢弃" % p.water)
+elif CHECK == "43":
+    # 防抖不能误杀真人连点：间隔 0.3s 后必须正常执行
+    _back_to_game()
+    p = ui.CUR_PLANT
+    p._ap = 3
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui.handle_key("w")
+    w1, ap1 = p.water, p.ap
+    ui.T += 0.3
+    ui.handle_key("w")
+    assert p.ap == ap1 - 1 and p.water > w1, "0.3s 后的第二次被误杀：水%.1f→%.1f ap%d→%d" % (
+        w1, p.water, ap1, p.ap)
+    print("[check] 43 通过：0.3s 再按 w 正常执行 ap%d→%d" % (ap1, p.ap))
+elif CHECK == "44":
+    # 抽屉纯鼠标：点行直接执行 → 点底部收起 → 点竖条展开；抽屉开着也不吃 Enter/ESC
+    _back_to_game()
+    p = ui.CUR_PLANT
+    p._ap = 3
+    ui.SIDE["open"] = True
+    ui.render_ops()
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    n0, ap0 = p.nutrient, p.ap
+    ui._game_click_at(ui.SIDE_X + 0.1, _side_row(1))          # 第 2 行 = m 汲取养分
+    assert p.nutrient > n0 and p.ap == ap0 - 1, "点第 2 行没汲取养分"
+    print("[check] 44a 通过：点第 2 行 → 养分 %.0f→%.0f ap%d→%d"
+          % (n0, p.nutrient, ap0, p.ap))
+
+    ui.T += 0.3
+    ui._game_click_at(ui.SIDE_X + 0.1, ui.side_top() - ui.SIDE_PX[1] * ui.U + 16 * ui.U)
+    assert ui.SIDE["open"] is False, "点抽屉底部没收起"
+    print("[check] 44b 通过：点底部收起")
+
+    ui.T += 0.3
+    ui._game_click_at(ui.SIDE_X + 0.05, ui.side_top() - 100 * ui.U)
+    assert ui.SIDE["open"] is True, "点竖条没展开"
+    print("[check] 44c 通过：点竖条展开")
+
+    # 抽屉展开状态下 Enter 必须走结算（不再被抽屉吃掉）
+    wk0 = ui.CUR_CLOCK.week
+    ui.T += 0.3
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui.handle_key("enter")
+    assert ui.MODE == "game" and ui.CUR_CLOCK.week == wk0 + 1, \
+        "抽屉展开时 Enter 没结算：第 %d 周 → %s" % (wk0, ui.CUR_CLOCK.week)
+    print("[check] 44d 通过：抽屉展开时 Enter 仍结算（第 %d → %d 周）"
+          % (wk0, ui.CUR_CLOCK.week))
+
+    # 抽屉展开状态下 ESC 必须走返回（有改动仍两下）
+    ui.SIDE["open"] = True
+    ui.DIRTY = True
+    ui._ESC_CONFIRM["on"] = False
+    ui.T += 0.3
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui.handle_key("escape")
+    assert ui.MODE == "game" and ui._ESC_CONFIRM["on"] and ui.SIDE["open"] is True, \
+        "抽屉展开时第一下 ESC 不该退、也不该被抽屉吃"
+    ui.T += 0.3
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui.handle_key("escape")
+    assert ui.MODE == "slots", "第二下 ESC 没退：%s" % ui.MODE
+    print("[check] 44e 通过：抽屉展开时 ESC 仍走返回，有改动两下")
+elif CHECK == "45":
+    # 同一次点击连派发两次（间隔 0）只执行一次；旧编号别名只对有档生效
+    _back_to_game()
+    p = ui.CUR_PLANT
+    p._ap = 3
+    ui.SIDE["open"] = True
+    ui.render_ops()
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ap0 = p.ap
+    ui._game_click_at(ui.SIDE_X + 0.1, _side_row(0))
+    ui._game_click_at(ui.SIDE_X + 0.1, _side_row(0))
+    assert p.ap == ap0 - 1, "两次点击执行了 %d 次" % (ap0 - p.ap)
+    print("[check] 45a 通过：连点两次只扣 1 点（ap%d→%d）" % (ap0, p.ap))
+
+    ui.T += 0.3
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    p._ap = 3
+    w0 = p.water
+    ui.handle_key("1")                                        # 有档：旧编号 1 = w
+    assert p.ap == 2 and p.water > w0, "有档按 1 没等价 w：水%.0f→%.0f ap%d" % (w0, p.water, p.ap)
+    print("[check] 45b 通过：有档按 1 等价 w（水%.0f→%.0f ap3→2）" % (w0, p.water))
+
+    ui.T += 0.3
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui.SIDE["open"] = False
+    ui.CUR_PLANT, ui.CUR_CLOCK, ui.SLOT = None, None, 0
+    k0 = ui.STATE["kind"]
+    ui.handle_key("1")                                        # 演示态：别名不生效，仍切品种
+    assert ui.STATE["kind"] != k0, "演示态按 1 被别名吃了，没换品种"
+    print("[check] 45c 通过：演示态按 1 仍切品种 %s→%s（别名只对有档生效）"
+          % (k0, ui.STATE["kind"]))
+elif CHECK == "46":
+    # 浮层模态：打开后只认 ←/→ 1-9 Enter ESC，其余键既不关层也不执行
+    _back_to_game()
+    p = ui.CUR_PLANT
+    p._ap = 3
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui.handle_key("t")
+    assert ui.SUB["mode"] == 1, "按 t 没打开浮层：%s" % ui.SUB
+    print("[check] 46a1 通过：按 t 打开浮层 cmd=%s（%d 档）"
+          % (ui.SUB["cmd"], len(ui.SUB["opts"])))
+
+    sel0, opts0 = ui.SUB["sel"], len(ui.SUB["opts"])
+    ui.T += 0.3
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui.handle_key("t")                                        # 同一个命令键，不得关层
+    assert ui.SUB["mode"] == 1 and ui.SUB["sel"] == sel0, \
+        "同一个命令键把浮层关了或改了选中：%s" % ui.SUB
+    print("[check] 46a2 通过：浮层内再按 t 仍 mode=1、sel 未变")
+
+    for k in ("q", "4"):
+        ui.T += 0.3
+        ui._DEBOUNCE.update(k=None, t=-9.0)
+        ui.handle_key(k)
+        assert ui.SUB["mode"] == 1 and ui.SUB["sel"] == sel0, \
+            "按 %s 把关层或改了选中：%s" % (k, ui.SUB)
+    print("[check] 46b 通过：q、4 均被忽略，仍 mode=1")
+
+    ui.T += 0.3
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui.handle_key("right")
+    assert ui.SUB["mode"] == 1 and ui.SUB["sel"] == (sel0 + 1) % opts0, \
+        "→ 没移动选中：%s" % ui.SUB
+    ui.T += 0.3
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui.handle_key("1")
+    assert ui.SUB["sel"] == 0, "按 1 没把选中收到 0：%d" % ui.SUB["sel"]
+    ap0 = p.ap
+    ui.T += 0.3
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui.handle_key("enter")
+    assert ui.SUB["mode"] == 0, "Enter 没确认关层：%s" % ui.SUB
+    assert p.ap == ap0 - 1, "Enter 确认没扣点：ap%d→%d" % (ap0, p.ap)
+    print("[check] 46c 通过：→ 移选中、1 收 0、Enter 执行并关层（ap%d→%d）" % (ap0, p.ap))
+
+    p._ap = 3
+    ui.T += 0.3
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui.handle_key("t")
+    assert ui.SUB["mode"] == 1, "第二次开浮层失败：%s" % ui.SUB
+    ui.T += 0.3
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui.handle_key("escape")
+    assert ui.SUB["mode"] == 0, "ESC 没关层：%s" % ui.SUB
+    print("[check] 46d 通过：ESC 关层")
+
+    p._ap = 3
+    try:
+        ui.build_sub_panel("x", [("a", {}), ("b", {}), ("c", {}), ("d", {})], 0)
+    except AssertionError:
+        print("[check] 46e 通过：四档触发断言（面板只画三行）")
+    else:
+        raise AssertionError("四档没有触发断言")
+elif CHECK == "47":
+    # r6b 抽屉缩高 448→428（行高 38→36）：第 1 / 5 / 10 行都必须命中，
+    # 第 10 行不能落进「底部 32px 收起区」；点击分区阈值已由 380/38 改为 360/36
+    _back_to_game()
+    p = ui.CUR_PLANT
+    ui.SIDE["open"] = True
+    ui.render_ops()
+
+    p._ap = 3
+    ui.T += 0.3
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    w0 = p.water
+    ui._game_click_at(ui.SIDE_X + 0.1, _side_row(0))            # 第 1 行 w
+    assert p.water > w0 and p.ap == 2, "点第 1 行（吸水）没执行：水 %s→%s ap %s" % (
+        w0, p.water, p.ap)
+    print("[check] 47a 通过：第 1 行吸水 %.0f→%.0f ap3→2" % (w0, p.water))
+
+    p._ap = 3
+    ui.T += 0.3
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui._game_click_at(ui.SIDE_X + 0.1, _side_row(7))            # 第 8 行 g 分配糖类
+    assert ui.SUB["mode"] == 1 and ui.SUB["cmd"] == "allocate", \
+        "点第 8 行（分配糖类）没开浮层：%s open=%s" % (ui.SUB, ui.SIDE["open"])
+    print("[check] 47b 通过：第 8 行分配糖类开浮层 cmd=allocate、抽屉仍展开")
+    ui.handle_key("escape")
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    assert ui.SUB["mode"] == 0, "分配糖类浮层 ESC 没关"
+
+    ui.T += 0.3
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui._game_click_at(ui.SIDE_X + 0.1, _side_row(9))            # 第 10 行 f 结果
+    assert ui.SIDE["open"] is True, "点第 10 行被当成「点底部收起」"
+    print("[check] 47c 通过：第 10 行仍是命令行、抽屉未被收起")
+
+    ui.T += 0.3
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui._game_click_at(ui.SIDE_X + 0.1, ui.side_top() - ui.SIDE_PX[1] * ui.U + 16 * ui.U)
+    assert ui.SIDE["open"] is False, "第 10 行之后点底部没收起"
+    print("[check] 47d 通过：第 10 行与底部收起区分界正确")
+
+
+elif CHECK == "48":
+    # 成就读写：缺文件→空表；坏 JSON→空表；解锁幂等；首次周数不覆盖；非法键过滤
+    if os.path.exists(stage1.ACH_PATH):
+        os.remove(stage1.ACH_PATH)
+    stage1.ACH_NEW.clear()
+    assert stage1.load_achievements() == {"版本": 1, "征服": {}, "称号": {}}, "缺文件不是空表"
+    with open(stage1.ACH_PATH, "w", encoding="utf-8") as f:
+        f.write("{坏 json")
+    assert stage1.load_achievements() == {"版本": 1, "征服": {}, "称号": {}}, "坏文件没兜成空表"
+    os.remove(stage1.ACH_PATH)
+    ok1 = stage1.ach_unlock(stage1.load_achievements(), "初绽")
+    assert ok1 and os.path.exists(stage1.ACH_PATH), "解锁没建文件"
+    assert len(stage1.ACH_NEW) == 1 and stage1.ACH_NEW[-1]["名"] == "初绽", stage1.ACH_NEW
+    b1 = open(stage1.ACH_PATH, "rb").read()
+    ok2 = stage1.ach_unlock(stage1.load_achievements(), "初绽")
+    b2 = open(stage1.ACH_PATH, "rb").read()
+    assert ok2 is False and b1 == b2 and len(stage1.ACH_NEW) == 1, "同称号二次解锁改了文件/推了队列"
+    assert stage1.ach_conquer(stage1.load_achievements(), "绿萝", "温带季风", 136) is True
+    assert stage1.ach_conquer(stage1.load_achievements(), "绿萝", "温带季风", 999) is False
+    d = stage1.load_achievements()
+    assert d["征服"]["绿萝"]["温带季风"]["周"] == 136, "首次周数被覆盖：%r" % d
+    assert len(d["称号"]["初绽"]["日期"].split("-")) == 3, d["称号"]["初绽"]
+    with open(stage1.ACH_PATH, "w", encoding="utf-8") as f:
+        json.dump({"版本": 1, "征服": {"不存在": {"x": {"周": 1, "日期": "d"}},
+                                     "绿萝": {"火星": {"周": 1, "日期": "d"}}},
+                   "称号": {"瞎写": {"日期": "d"}}}, f, ensure_ascii=False)
+    assert stage1.load_achievements() == {"版本": 1, "征服": {}, "称号": {}}, "非法键没过滤"
+    print("[check] 48 通过：缺/坏文件空表、解锁幂等、首次周数不覆盖、非法键过滤")
+elif CHECK == "49":
+    # 升级触发：Lv5 → 征服格 + 初绽 + 极地之花 + 速成花开（第 100 周）；不覆盖；雪松苔原无「极地之花」
+    if os.path.exists(stage1.ACH_PATH):
+        os.remove(stage1.ACH_PATH)
+    stage1.ACH_NEW.clear()
+    p = stage1.Plant("绿萝", "极地苔原")
+    p._week = 100
+    p._level = 4
+    p._ogrowth = {"根": 999.0, "茎": 999.0, "叶": 999.0}
+    assert p.check_level_up() is True and p._level == 5
+    d = stage1.load_achievements()
+    assert d["征服"]["绿萝"]["极地苔原"]["周"] == 100, d
+    for nm in ("初绽", "极地之花", "速成花开"):
+        assert nm in d["称号"], "缺称号 %s：%r" % (nm, d["称号"])
+    assert len(stage1.ACH_NEW) == 4, "推队列条数不对：%r" % (stage1.ACH_NEW,)
+    p2 = stage1.Plant("绿萝", "极地苔原")
+    p2._week = 200
+    p2._level = 4
+    p2._ogrowth = {"根": 999.0, "茎": 999.0, "叶": 999.0}
+    p2.check_level_up()
+    assert stage1.load_achievements()["征服"]["绿萝"]["极地苔原"]["周"] == 100, "首次周数被覆盖"
+    assert len(stage1.ACH_NEW) == 4, "重复达成又推了队列：%r" % (stage1.ACH_NEW,)
+    p3 = stage1.Plant("雪松", "极地苔原")
+    p3._week = 200
+    p3._level = 4
+    p3._ogrowth = {"根": 999.0, "茎": 999.0, "叶": 999.0}
+    p3.check_level_up()
+    d3 = stage1.load_achievements()
+    assert d3["征服"]["雪松"]["极地苔原"]["周"] == 200, d3["征服"].get("雪松")
+    assert "速成花开" in d3["称号"]
+    names = [x["名"] for x in stage1.ACH_NEW]
+    assert names.count("极地之花") == 1, "雪松也触发了极地之花：%r" % names
+    assert len(stage1.ACH_NEW) == 5, "雪松 200 周应只多 1 条征服格：%r" % (stage1.ACH_NEW,)
+    print("[check] 49 通过：Lv5 一次点亮 征服格+初绽+极地之花+速成花开；不覆盖首次周数；雪松无 极地之花")
+elif CHECK == "50":
+    # 果实触发：4 颗不给、第 5 颗给「硕果累累」；图鉴集齐给「园艺家」；stage1 钩子齐全
+    if os.path.exists(stage1.ACH_PATH):
+        os.remove(stage1.ACH_PATH)
+    stage1.ACH_NEW.clear()
+    p = stage1.Plant("绿萝", "亚洲温带季风")
+    p._week = 50
+    p._fruit_count = 4
+    stage1.ach_fruit(p)
+    assert "硕果累累" not in stage1.load_achievements()["称号"], "4 颗就给了硕果累累"
+    p._fruit_count = 5
+    stage1.ach_fruit(p)
+    assert "硕果累累" in stage1.load_achievements()["称号"], "第 5 颗没给硕果累累"
+    assert "园艺家" not in stage1.load_achievements()["称号"], "图鉴没集齐就给了园艺家"
+    p._fruit_dex_done = True
+    stage1.ach_fruit(p)
+    assert "园艺家" in stage1.load_achievements()["称号"], "图鉴集齐没给园艺家"
+    src = open(os.path.join(HERE, "stage1.py"), encoding="utf-8").read()
+    assert src.count("ach_fruit(self)") == 1, "stage1 缺 ach_fruit(self) 钩子"
+    assert src.count("save_fruit_dex(self._fruit_dex, self._fruit_dex_done)\n        ach_fruit(self)") == 1
+    print("[check] 50 通过：4 颗不给 / 第 5 颗硕果累累 / 图鉴集齐园艺家 / 结算钩子就位")
+elif CHECK == "51":
+    # 周结算触发：第 239 不触发；第 240 未死且 困难/极限 触发；枯死不触发；正常格不触发
+    if os.path.exists(stage1.ACH_PATH):
+        os.remove(stage1.ACH_PATH)
+
+    class _C:
+        week = 239
+
+    p = stage1.Plant("雪松", "南美热带雨林")          # 困难
+    stage1.ach_week(p, _C())
+    assert "绝境求生" not in stage1.load_achievements()["称号"], "第 239 周就触发"
+    _C.week = 240
+    p._health = {"根": 0.0, "茎": 50.0, "叶": 50.0}
+    stage1.ach_week(p, _C())
+    assert "绝境求生" not in stage1.load_achievements()["称号"], "枯死也触发"
+    p._health = {"根": 1.0, "茎": 50.0, "叶": 50.0}
+    stage1.ach_week(p, _C())
+    assert "绝境求生" in stage1.load_achievements()["称号"], "困难格第 240 周没触发"
+    os.remove(stage1.ACH_PATH)
+    q = stage1.Plant("绿萝", "亚洲温带季风")          # 正常
+    stage1.ach_week(q, _C())
+    assert "绝境求生" not in stage1.load_achievements()["称号"], "正常格也触发了"
+    r = stage1.Plant("水稻", "极地苔原")               # 极限
+    stage1.ach_week(r, _C())
+    assert "绝境求生" in stage1.load_achievements()["称号"], "极限格没触发"
+    src = open(os.path.join(HERE, "stage1.py"), encoding="utf-8").read()
+    for tok in ("ach_week(self, clock)", "ach_flower(self)", "ach_fruit(self)", "ach_bootstrap()"):
+        assert tok in src, "stage1 缺钩子 %s" % tok
+    print("[check] 51 通过：239 不触发 / 240 困难+极限触发 / 枯死不触发 / 正常格不触发")
+elif CHECK == "52":
+    # 删档不删成就；ach_bootstrap 旧档补记（不推队列、幂等、无变化不建文件）
+    if os.path.exists(stage1.ACH_PATH):
+        os.remove(stage1.ACH_PATH)
+    stage1.ACH_NEW.clear()
+    stage1.ach_unlock(stage1.load_achievements(), "初绽")
+    b1 = open(stage1.ACH_PATH, "rb").read()
+    stage1.ACH_NEW.clear()
+    assert not os.path.abspath(stage1.ACH_PATH).startswith(os.path.abspath(SV.SAVE_DIR)), "成就文件不应放在 存档 目录里"
+    SV.delete(1)
+    b2 = open(stage1.ACH_PATH, "rb").read()
+    assert b1 == b2, "删档改动了成就文件"
+    os.remove(stage1.ACH_PATH)
+    stage1.SAVE_DIR = SV.SAVE_DIR      # 旧档补记读的是 stage1.SAVE_DIR（测试里重定向到临时目录）
+    snap = SV.new_game(1, "绿萝", "极地苔原")
+    snap.update({"等级": 5, "周数": 88, "果实总数": 5})
+    SV.save(1, snap)
+    SV.new_game(2, "雪松", "亚洲温带季风")
+    if os.path.exists(SV.slot_path(3)):
+        SV.delete(3)
+    with open(stage1.DEX_PATH, "w", encoding="utf-8") as f:
+        json.dump({"集齐": True}, f, ensure_ascii=False)
+    assert stage1.ach_bootstrap() is True, "旧档补记没返回变化"
+    d = stage1.load_achievements()
+    assert d["征服"].get("绿萝", {}).get("极地苔原", {}).get("周") == 88, d["征服"]
+    assert d["征服"]["绿萝"]["极地苔原"]["日期"] == "—", d["征服"]
+    for nm in ("园艺家", "初绽", "极地之花", "硕果累累"):
+        assert nm in d["称号"], "补记缺 %s：%r" % (nm, d["称号"])
+    assert "速成花开" not in d["称号"], "速成花开不该被补记"
+    assert "绝境求生" not in d["称号"], "低周数不该补绝境求生"
+    assert stage1.ACH_NEW == [], "补记推了提示队列：%r" % (stage1.ACH_NEW,)
+    assert stage1.ach_bootstrap() is False, "二次补记不是幂等"
+    os.remove(stage1.ACH_PATH)
+    with open(stage1.DEX_PATH, "w", encoding="utf-8") as f:
+        json.dump({}, f)
+    SV.delete(1)                      # 只剩一档正常格 Lv0 第 1 周 → 无任何可补项
+    SV.new_game(2, "雪松", "亚洲温带季风")
+    if SV.exists(3):
+        SV.delete(3)
+    assert stage1.ach_bootstrap() is False and not os.path.exists(stage1.ACH_PATH), \
+        "无变化却建了成就文件"
+    print("[check] 52 通过：删档不删成就；旧档补记 园艺家+初绽+极地之花+硕果累累（日期—、不推队列、幂等）")
+elif CHECK == "53":
+    # 界面：主页 5 钮命中；成就屏两页签切换/返回；规则 10 模块；达成提示层可播可收
+    assert len(ui.Home.LABELS) == 5 and ui.Home.LABELS[4] == "成就", ui.Home.LABELS
+    h, a = ui.home, ui.ach
+    assert h is not None and a is not None, "主页/成就屏未建"
+    p4 = (ui.left_x() + 324.5 * ui.U, h.btn_y(3))
+    p3 = (ui.left_x() + 105.5 * ui.U, h.btn_y(3))
+    assert h.hit_at(p4) == 4 and h.hit_at(p3) == 3, (h.hit_at(p4), h.hit_at(p3))
+    assert ui.RULE_LIMIT == 10, ui.RULE_LIMIT
+    mods = ui.rule_modules()
+    assert len(mods) >= 10 and mods[9][0].startswith("十、"), [m[0] for m in mods][:10]
+    ui.go_home()
+    ui.T += 0.3
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    h.activate(4)
+    assert ui.MODE == "ach", ui.MODE
+    assert a.tab == 0 and all(e.enabled for e in a.cells) and not any(e.enabled for e in a.cards)
+    a.key("right")
+    assert a.tab == 1 and not any(e.enabled for e in a.cells) and all(e.enabled for e in a.cards)
+    a.key("left")
+    assert a.tab == 0
+    a.key("escape")
+    assert ui.MODE == "home", ui.MODE
+    sc = ui.scene
+    sc.show(True)
+    sc.toast.play([{"类型": "称号", "名": "绝境求生", "星": 4, "周": 0}])
+    sc.toast.seek(0.50)
+    on = sum(1 for e in sc.toast.spr if e.enabled)
+    assert on >= 4, "提示层亮起槽位只有 %d" % on
+    sc.toast.seek(ui.ACHTOAST_T - 0.04)
+    on2 = sum(1 for e in sc.toast.spr if e.enabled)
+    assert 0 <= on2 <= on, "淡出末段槽位 %d" % on2
+    sc.toast.seek(ui.ACHTOAST_T)
+    sc.toast.step(0.05)
+    assert sc.toast.cur is None and not any(e.enabled for e in sc.toast.spr), "播完没收"
+    sc.toast.stop()
+    sc.show(False)
+    print("[check] 53 通过：主页 5 钮命中(图鉴=3/成就=4)、成就屏切页返回、规则 10 模块、提示层峰值 %d 槽" % on)
+elif CHECK == "54":
+    # V7.9 待办3：露气五键 J/K/L/N/O 演出（图标/时长/五分支/锚点/两处挂钩）+ 预判选类确认反馈
+    for _c in ("j", "k", "l", "n", "o"):
+        assert _c in ui.FX_T0 and _c in ui.FX_DUR, "FX_T0/FX_DUR 缺键 %s" % _c
+        assert abs(ui.FX_DUR[_c] - ui.FX_T0[_c] * 1.5) < 1e-9, "%s 时长不是 ×1.5" % _c
+    for _nm in ("ask", "check", "shield", "swap", "warn", "glow"):
+        assert ui._fx_icon(_nm) is not None, "缺贴纸图标 %s" % _nm
+    print("[check] 54a 通过：FX_T0/FX_DUR 各 +5 键(×1.5)、6 枚新贴纸 ask/check/shield/swap/warn/glow")
+
+    _back_to_game()
+    ui.scene.show(True)
+    fx = ui.scene.fx
+    anc = (0.52, ui.EB_Y, 0.13, 0.036)
+    for _c in ("j", "k", "l", "n", "o"):
+        fx.play(_c, "", anc)
+        assert fx.cmd == _c and abs(fx.dur - ui.FX_DUR[_c]) < 1e-9, "play(%s) 未起演" % _c
+        mx = 0
+        for _u in (0.05, 0.15, 0.30, 0.45, 0.60, 0.75, 0.90):
+            fx.seek(_u)
+            mx = max(mx, sum(1 for e in fx.spr if e.enabled))
+        assert mx >= 2, "%s 演出峰值槽位只有 %d" % (_c, mx)
+        fx.step(fx.dur + 0.02)
+        assert fx.cmd == "" and not any(e.enabled for e in fx.spr), "%s 播完没收" % _c
+    fx.play("j", "pick", anc)
+    fx.seek(0.35)
+    assert fx.cmd == "j" and fx.organ == "pick" and sum(1 for e in fx.spr if e.enabled) >= 2, "选类确认未起演"
+    fx.stop()
+    print("[check] 54b 通过：五分支逐帧可演(峰值槽≥2)、播完自动收；j/pick 确认可演")
+
+    p = ui.CUR_PLANT
+    assert p is not None
+    p._dew = 4.0
+    _k_cent = ui._ev_btn_centers(p)
+    assert "k" in _k_cent or ui._fx_bar_anchor("k", None)[0] < 0.86, "锚点函数不对"
+    # N 换糖：需事件期
+    if not p._ev:
+        p._ev = {"名": "虫潮", "剩": 1}
+    p._swaps = 0
+    p._swap_event = None
+    p._dew = 4.0
+    fx.stop()
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui._dew_key("n")
+    assert fx.cmd == "n", "N 换糖生效未挂演出（cmd=%r）" % fx.cmd
+    # O 透支：大事件 + 露气<4 + 无旧债 + 有器官<70
+    _big = next(k for k, v in stage1.EVENTS.items() if v.get("tier") == "big")
+    p._ev = {"名": _big, "剩": 1}
+    p._dew = 3.0
+    p._dew_debt = 0
+    p._health = {"叶": 60.0, "茎": 80.0, "根": 80.0}
+    fx.stop()
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui._dew_key("o")
+    assert fx.cmd == "o", "O 透支生效未挂演出（cmd=%r）" % fx.cmd
+    # L 领取：正面事件（蜜露）
+    p._ev = {"名": "蜜露", "剩": 1}
+    p._revealed = None
+    p._dew = 2.0
+    fx.stop()
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui._dew_key("l")
+    assert fx.cmd == "l", "L 领取生效未挂演出（cmd=%r）" % fx.cmd
+    # K 反制：需 _ev_eff 存在（apply_snap 会带出）
+    p._ev = {"名": "虫潮", "剩": 1}
+    p._countered = None
+    p._dew = 4.0
+    if p._ev_eff is None:
+        p._ev_eff = {}
+    fx.stop()
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui._dew_key("k")
+    assert fx.cmd == "k", "K 反制生效未挂演出（cmd=%r）" % fx.cmd
+    # J 预判展开 + 1-6 选类确认（pick）
+    p._pred = None
+    p._sm_next = {"名": "虫潮", "gap": 1}
+    p._bg_next = None
+    fx.stop()
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui._dew_key("j")
+    assert ui.PRED["mode"] and fx.cmd == "j", "J 预判展开未挂演出（cmd=%r mode=%s）" % (fx.cmd, ui.PRED["mode"])
+    fx.stop()
+    ui._DEBOUNCE.update(k=None, t=-9.0)
+    ui._pred_key("1")
+    assert (not ui.PRED["mode"]) and fx.cmd == "j" and fx.organ == "pick" and fx.anchor is not None, \
+        "1-6 选类确认未挂演出（cmd=%r organ=%r）" % (fx.cmd, fx.organ)
+    fx.stop()
+    print("[check] 54c 通过：N/O/L/K 生效分支各挂 fx_play、J 展开与 1-6 确认 pick 各挂一次")
+
+elif CHECK == "55":
+    # V7.9.2 四项修复：音量行 ◀−10 / ▶+10；规则章节顺序与 V7 界面说明
+    w = ui.SET_ROW_PX[0]
+
+    def _bounds(vol):
+        val = "◀  %d%%  ▶" % vol
+        d = ui._ZD(ui.ImageDraw.Draw(ui.Image.new("L", (1, 1))))
+        tw = d.textlength(val, font=ui.font(22))
+        return tw, w - tw - 34.0, w - tw - 34.0 + tw
+
+    _real_vol = ui.sfx.volume
+    for vol in range(0, 101, 10):
+        ui.sfx.volume = lambda v=vol: v
+        tw, vx0, vx1 = _bounds(vol)
+        assert ui._sfx_vol_delta_from_local_x(vx0 + 1) == -10, (vol, "◀ 未 −10")
+        assert ui._sfx_vol_delta_from_local_x(vx1 - 1) == 10, (vol, "▶ 未 +10")
+        assert ui._sfx_vol_delta_from_local_x(10) == -10, (vol, "行左侧未 −10")
+        assert ui._sfx_vol_delta_from_local_x(w - 10) == 10, (vol, "行右侧未 +10")
+    ui.sfx.volume = _real_vol
+
+    calls = []
+    ss = ui.SoundSet()
+    ss.rows = [None] * 4
+    ss.sel = 0
+    ss.refresh = lambda: None
+    ss._bump = lambda d: calls.append(d)
+
+    def _click_x(lx):
+        ss.click_at((ui.SET_POS[0] + (lx - w / 2.0) * ui.U, ss.row_y(1)), False)
+
+    tw, vx0, vx1 = _bounds(ui.sfx.volume())
+    _click_x(vx0 + 1)
+    assert calls[-1] == -10, ("SoundSet.click_at 点 ◀ 未 −10", calls)
+    _click_x(vx1 - 1)
+    assert calls[-1] == 10, ("SoundSet.click_at 点 ▶ 未 +10", calls)
+    calls.clear()
+    ss.key("left")
+    assert calls[-1] == -10, ("左右键 left 未 −10", calls)
+    ss.key("right")
+    assert calls[-1] == 10, ("左右键 right 未 +10", calls)
+
+    mods = [m[0] for m in ui.rule_modules()[:10]]
+    assert mods[7].startswith("八、成就机制"), mods
+    assert mods[8].startswith("九、图形界面版（V7）"), mods
+    assert mods[9].startswith("十、参数一览"), mods
+    assert not any("V6" in m for m in mods), mods
+    print("[check] 55 通过：音量行 ◀−10/▶+10、行左右半区兜底、SoundSet.click_at 与左右键回归；未写设置")
+    print("[check] 55 规则顺序：%s" % " | ".join(mods[7:10]))
+
+elif CHECK == "56":
+    # V7.9.3 存档卡标题行：「▶ 当前」不再与自定义存档名重叠
+    d = ui._ZD(ui.ImageDraw.Draw(ui.Image.new("L", (1, 1))))
+    w = ui.CARD_PX[0]
+    cur_w = d.textlength("▶ 当前", font=ui.font(18))
+    f24 = ui.tfont(24)
+    for nm in ["", "mac", "雪松", "我的雪松小可爱", "一二三四五六七八九十十一"]:
+        for i in (1, 3):
+            title, tx, shown, cur_x = ui._card_title_layout(d, i, nm, True, w)
+            assert title == "存档 %d" % i, title
+            assert tx > 120 + d.textlength(title, font=f24) - 0.01, (nm, "名字压到标题")
+            assert cur_x is not None
+            if shown:
+                nw = d.textlength(shown, font=f24)
+                assert shown == nm or shown.endswith("…"), (nm, shown)
+                assert cur_x >= tx + nw + 9.99, (nm, "当前标记压到名字", tx, nw, cur_x)
+            else:
+                assert cur_x >= 120 + d.textlength(title, font=f24) + 11.99, (nm, "当前标记压到标题")
+            assert cur_x + cur_w <= w - 132 - 12 + 0.01, (nm, "当前标记侵入时间列", cur_x, cur_w)
+    title, tx, shown, cur_x = ui._card_title_layout(d, 3, "mac", False, w)
+    assert cur_x is None and shown == "mac", (shown, cur_x)
+    print("[check] 56 通过：存档卡标题「存档 N → 名字 → ▶ 当前」不重叠，且不侵入右侧时间列")
+
+
